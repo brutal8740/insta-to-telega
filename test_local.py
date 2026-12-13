@@ -111,9 +111,9 @@ async def wait_up(http):
     raise AssertionError("bot did not start")
 
 
-def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000]):
+def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000], kind="private"):
     mid[0] += 1
-    m = {"message_id": mid[0], "chat": {"id": int(chat)}, "text": text}
+    m = {"message_id": mid[0], "chat": {"id": int(chat), "type": kind}, "text": text}
     if reply_to:
         m["reply_to_message"] = {"message_id": reply_to}
     updates.append({"update_id": mid[0], "message": m})
@@ -325,12 +325,36 @@ async def main():
             await wait_for(lambda: "Автоответ" in sent[-1]["text"] and "не сработал" in sent[-1]["text"], "ai error")
             claude_mode[0] = "ok"; ok.append("AI: error reported to owner")
 
+            n = len(sent)
+            tg_msg("/id@inplusinboxbot", chat="-100500", kind="supergroup")
+            await wait_for(lambda: len(sent) > n and "-100500" in sent[-1]["text"], "/id in a group")
+            ok.append("group: /id@bot shows the group id")
+
             tg_msg("/auto off")
             await wait_for(lambda: "выключены" in sent[-1]["text"], "auto off")
             n = len(claude_calls)
             await post4(dm4("7005", "e1", "narxi?"))
             await asyncio.sleep(1.0)
             assert len(claude_calls) == n; ok.append("AI: /auto off")
+    finally:
+        bot.terminate()
+        out += bot.communicate(timeout=10)[0].decode()
+
+    # fifth run: the bot lives in a group (TG_CHAT_ID = group id)
+    sent.clear(); graph_calls.clear()
+    G = "-100777"
+    bot = start_bot(os.path.join(tmp, "inbox5.db"), G)
+    try:
+        async with ClientSession() as http:
+            await wait_up(http)
+            await asyncio.sleep(1.5)
+            tg_msg("/learn@inplusinboxbot Samsung A55 — 5 200 000 so'm", chat=G, kind="supergroup")
+            await wait_for(lambda: sent and "Запомнил" in sent[-1]["text"], "learn in group")
+            n = len(sent)
+            tg_msg("Ruslan aka, narxlar to'g'rimi?", chat=G, kind="supergroup")
+            tg_msg("ha", reply_to=999999, chat=G, kind="supergroup")
+            await asyncio.sleep(0.8)
+            assert len(sent) == n; ok.append("group: /learn@bot works, ordinary talk ignored")
     finally:
         bot.terminate()
         out += bot.communicate(timeout=10)[0].decode()

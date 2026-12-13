@@ -554,14 +554,28 @@ async def teach_command(chat_id, text, mid):
 
 
 async def on_tg_message(msg):
-    chat_id = str((msg.get("chat") or {}).get("id", ""))
+    chat = msg.get("chat") or {}
+    chat_id = str(chat.get("id", ""))
+    in_group = chat.get("type") in ("group", "supergroup")
     text = (msg.get("text") or "").strip()
+    if text.startswith("/"):  # in groups commands look like /learn@inplusinboxbot
+        first, _, rest = text.partition(" ")
+        first, _, rest_nl = first.partition("\n")
+        tail = " ".join(x for x in (rest_nl, rest) if x) if rest_nl else rest
+        text = (first.split("@", 1)[0] + (" " + tail if tail else "")).strip()
+    if text == "/id":  # works in any chat: tells the chat id to put into TG_CHAT_ID
+        await tg_send(chat_id, "chat_id этого чата: %s\nВпишите его в Railway в переменную TG_CHAT_ID." % chat_id,
+                      msg.get("message_id"))
+        return
     if not TG_CHAT_ID:
-        await tg_send(chat_id, "Ваш chat_id: %s\nВпишите его в Railway в переменную TG_CHAT_ID." % chat_id)
+        if not in_group:
+            await tg_send(chat_id, "Ваш chat_id: %s\nВпишите его в Railway в переменную TG_CHAT_ID." % chat_id)
         return
     if chat_id != TG_CHAT_ID:
+        if msg.get("migrate_to_chat_id"):
+            log.warning("group %s became %s: put the new id into TG_CHAT_ID", chat_id, msg["migrate_to_chat_id"])
         return  # strangers are ignored
-    if text in ("/start", "/id"):
+    if text == "/start":
         await tg_send(chat_id, "Бот работает. chat_id: %s\n\n%s" % (chat_id, HELP), msg.get("message_id"))
         return
     if text == "/check":
@@ -573,6 +587,8 @@ async def on_tg_message(msg):
         await teach_command(chat_id, text, msg.get("message_id"))
         return
     reply = msg.get("reply_to_message")
+    if in_group and not text.startswith("/") and (not reply or not link_get(reply.get("message_id"))):
+        return  # ordinary talk in the group: not for the bot
     if not reply:
         if text:
             await tg_send(chat_id, "Чтобы ответить клиенту, нажмите «Ответить» (реплай) на его сообщение.",
