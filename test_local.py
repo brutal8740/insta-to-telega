@@ -69,9 +69,13 @@ async def m_claude(request):
                                                              "message": "test error"}}, status=400)
     last = body["messages"][-1]["content"]
     if "kredit" in last:
-        out = {"reply": "Menejer tez orada javob beradi.", "need_human": True}
+        out = {"reply": "Menejer tez orada javob beradi.", "need_human": True, "skip": False}
+    elif "zo'r" in last:
+        out = {"reply": "", "need_human": False, "skip": True}
     else:
-        out = {"reply": "iPhone 15 128GB — 11 500 000 so'm.", "need_human": False}
+        n = len(claude_calls)
+        out = {"reply": "iPhone 15 128GB — 11 500 000 so'm." + (" (%d)" % n if "Public" in last else ""),
+               "need_human": False, "skip": False}
     return web.json_response({"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
                               "content": [{"type": "text", "text": json.dumps(out)}],
                               "stop_reason": "end_turn", "stop_sequence": None,
@@ -257,7 +261,7 @@ async def main():
     sent.clear(); graph_calls.clear()
     bot = start_bot(os.path.join(tmp, "inbox4.db"), CHAT, extra={
         "ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d/claude" % MOCK_PORT,
-        "AUTO_DELAY": "0.4"})
+        "AUTO_DELAY": "0.4", "COMMENT_DELAY_MIN": "0", "COMMENT_DELAY_MAX": "0.1"})
 
     async def post4(payload):
         raw = json.dumps(payload).encode()
@@ -319,6 +323,35 @@ async def main():
             await wait_for(lambda: any(c[1] == "c90/replies" for c in graph_calls), "comment auto reply")
             assert claude_calls[-1]["body"]["messages"][-1]["content"].startswith("[Public comment")
             ok.append("AI: comment auto reply")
+
+            def cmt(i, text, author, media="m2"):
+                return {"entry": [{"changes": [{"field": "comments", "value": {
+                    "id": "k%d" % i, "text": text, "from": {"id": author, "username": "u" + author},
+                    "media": {"id": media}}}]}]}
+            n = len(claude_calls)
+            await post4(cmt(1, "🔥🔥😍", "801"))
+            await post4(cmt(2, "@dostim", "802"))
+            await wait_for(lambda: "Только смайлы" in sent[-1]["text"], "emoji comment marked")
+            await asyncio.sleep(0.5)
+            assert len(claude_calls) == n; ok.append("comments: emojis and tags skipped without AI")
+            await post4(cmt(3, "zo'r telefon", "803"))
+            await wait_for(lambda: len(claude_calls) == n + 1, "praise sent to AI")
+            await asyncio.sleep(0.5)
+            assert not any(c[1] == "k3/replies" for c in graph_calls); ok.append("comments: praise skipped by AI")
+            for i in range(4, 10):
+                await post4(cmt(i, "narxi qancha?", "9%02d" % i))
+            await wait_for(lambda: "много комментариев под этим постом" in sent[-1]["text"], "per-post limit")
+            await asyncio.sleep(0.6)
+            replied = [c for c in graph_calls if c[1].startswith("k") and c[1].endswith("/replies")]
+            assert len(replied) == 4, len(replied)  # 5 per post per hour: k3 (skipped) + 4
+            texts = [c[2]["message"] for c in replied]
+            assert len(set(texts)) == len(texts)
+            assert "latest public replies" in claude_calls[-1]["body"]["messages"][-1]["content"]
+            await post4(cmt(20, "rangi bormi?", "904", media="m3"))
+            await post4(cmt(21, "yana savol", "904", media="m3"))
+            await post4(cmt(22, "uchinchi savol", "904", media="m3"))
+            await wait_for(lambda: "уже ответил сегодня" in sent[-1]["text"], "per-author limit")
+            ok.append("comments: per-post and per-person limits, replies differ")
 
             claude_mode[0] = "error"
             await post4(dm4("7004", "d1", "salom"))

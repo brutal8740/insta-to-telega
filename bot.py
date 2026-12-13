@@ -16,6 +16,8 @@ import hmac
 import json
 import logging
 import os
+import random
+import re
 import sqlite3
 import time
 
@@ -63,6 +65,11 @@ TG_LIMIT = 4000  # Telegram allows 4096 characters per message
 AUTO_DELAY = float(os.environ.get("AUTO_DELAY", "8"))
 PAUSE_AFTER_HUMAN = 60 * 60  # after a manual reply the bot keeps quiet with this customer for an hour
 MAX_AUTO_PER_DAY = 30        # per customer, protection from loops and spam
+# Public replies under posts: look like a careful live seller, never like a spam bot.
+COMMENT_MAX_PER_HOUR = 15        # all posts together
+COMMENT_MAX_PER_POST_HOUR = 5    # one post
+COMMENT_PER_AUTHOR_DAY = 2       # one person
+COMMENT_DELAY = (float(os.environ.get("COMMENT_DELAY_MIN", "25")), float(os.environ.get("COMMENT_DELAY_MAX", "120")))
 
 
 # ---------------------------------------------------------------- database
@@ -148,14 +155,48 @@ def pause(ig_id, seconds=PAUSE_AFTER_HUMAN):
     kv_set("pause:" + ig_id, time.time() + seconds)
 
 
-def count_today(ig_id):
+def count_today(ig_id, limit=MAX_AUTO_PER_DAY):
     """Count one more auto-reply for this customer today; False when the daily limit is reached."""
     key = "cnt:%s:%s" % (ig_id, time.strftime("%Y%m%d", time.gmtime(time.time() + 5 * 3600)))
+    return take(key, limit)
+
+
+def take(key, limit):
     n = int(kv_get(key, "0") or 0)
-    if n >= MAX_AUTO_PER_DAY:
+    if n >= limit:
         return False
     kv_set(key, n + 1)
     return True
+
+
+def trivial(text):
+    """Only emojis, punctuation, likes or tags of friends: nothing to answer."""
+    t = re.sub(r"@[\w.]+", "", text or "")
+    t = re.sub(r"[\W_]+", "", t, flags=re.UNICODE)
+    return len(t) < 2
+
+
+def comment_limit(author_id, media_id):
+    """None if the bot may answer this comment, else the reason why not."""
+    hour = time.strftime("%Y%m%d%H", time.gmtime())
+    if not take("ca:%s:%s" % (author_id, time.strftime("%Y%m%d", time.gmtime())), COMMENT_PER_AUTHOR_DAY):
+        return "этому человеку бот уже ответил сегодня"
+    if media_id and not take("cp:%s:%s" % (media_id, hour), COMMENT_MAX_PER_POST_HOUR):
+        return "много комментариев под этим постом"
+    if not take("ch:" + hour, COMMENT_MAX_PER_HOUR):
+        return "много комментариев за час"
+    return None
+
+
+def recent_public():
+    try:
+        return json.loads(kv_get("recent_public", "[]"))
+    except Exception:
+        return []
+
+
+def remember_public(reply):
+    kv_set("recent_public", json.dumps((recent_public() + [reply])[-15:], ensure_ascii=False))
 
 
 DB = None
@@ -297,7 +338,7 @@ async def on_messaging(ev):
     await forward(text, "dm", sender, who)
     customer_text = "\n".join(p for p in (body, "[вложение: %s]" % extra if extra else "") if p)
     history_add(sender, "user", customer_text or "(без текста)")
-    if auto_on() and not paused(sender):
+    if auto_on() and not paused(sender) and not (trivial(body) and not extra):
         LATEST[sender] = mid
         asyncio.ensure_future(auto_reply_dm(sender, who, mid))
 
@@ -317,9 +358,19 @@ async def on_comment(value):
     text = "🗨 Новый %s от %s\n\n%s" % (where, who, value.get("text") or "(без текста)")
     if media:
         text += "\n\nПост: %s" % media
+    go = False
+    if auto_on():
+        if trivial(value.get("text")):
+            text += "\n\n🤐 Только смайлы/отметки — бот не отвечает."
+        else:
+            why = comment_limit(str(author.get("id", cid)), media)
+            if why:
+                text += "\n\n⏸ Бот не отвечает: %s (защита от спама). Ответьте сами, если нужно." % why
+            else:
+                go = True
     text += "\n\n↩️ Реплай — публичный ответ.\n↩️ Реплай «/dm текст» — личное сообщение автору."
     await forward(text, "comment", cid, who)
-    if auto_on() and value.get("text") and count_today("c" + str(author.get("id", cid))):
+    if go:
         asyncio.ensure_future(auto_reply_comment(cid, who, value.get("text")))
 
 
@@ -353,7 +404,9 @@ async def auto_reply_dm(sender, who, mid):
     history = history_get(sender)
     question = "\n".join(t for r, t in history[-3:] if r == "user")
     ex = [(q, a) for _, q, a in examples_all()]
-    reply, need, err = await ai.answer(kb_all(), ex, history, "dm")
+    reply, need, skip, err = await ai.answer(kb_all(), ex, history, "dm")
+    if skip:
+        return
     if reply and LATEST.get(sender) == mid and not paused(sender):
         ok, data = await graph("POST", "%s/messages" % sender_path(),
                                body={"recipient": {"id": sender}, "message": {"text": reply}})
@@ -367,12 +420,21 @@ async def auto_reply_dm(sender, who, mid):
 
 
 async def auto_reply_comment(cid, who, text):
+    await asyncio.sleep(random.uniform(*COMMENT_DELAY))  # a live seller does not answer in one second
+    if not auto_on():
+        return
     ex = [(q, a) for _, q, a in examples_all()]
-    reply, need, err = await ai.answer(kb_all(), ex, [("user", text)], "comment")
+    reply, need, skip, err = await ai.answer(kb_all(), ex, [("user", text)], "comment", recent_public())
+    if skip:
+        return
+    if reply and reply in recent_public():
+        reply, err = None, "ответ совпал с недавним — не отправил, чтобы не выглядеть как спам"
     if reply:
         ok, data = await graph("POST", "%s/replies" % cid, params={"message": reply})
         if not ok:
             reply, err = None, "Instagram: " + graph_error(data)
+        else:
+            remember_public(reply)
     await report_auto(reply, need, err, "comment", cid, who, text, "под комментарием")
 
 
