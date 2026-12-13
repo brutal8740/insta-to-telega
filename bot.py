@@ -822,6 +822,20 @@ HELP = """Команды:
 Ответили клиенту сами — бот молчит с ним 1 час. Реплай «/bot» на сообщение клиента — бот снова отвечает ему."""
 
 
+async def groups_report():
+    """State of the main group (topics) and of the operators' group."""
+    _forum["checked"] = 0
+    lines = ["Основная группа TG_CHAT_ID=%s: %s" % (TG_CHAT_ID or "(пусто)",
+                                                    "темы включены ✅" if await is_forum() else "темы выключены ❌")]
+    if not TG_ALERT_CHAT_ID:
+        lines.append("Группа операторов: TG_ALERT_CHAT_ID пустой — «нужен оператор» идёт в General основной группы.")
+    else:
+        data = await tg("sendMessage", chat_id=TG_ALERT_CHAT_ID, text="✅ Проверка: сюда будут приходить «нужен оператор».")
+        lines.append("Группа операторов TG_ALERT_CHAT_ID=%s: %s" % (
+            TG_ALERT_CHAT_ID, "работает ✅" if data.get("ok") else "ошибка ❌ " + str(data.get("description"))))
+    return "\n".join(lines)
+
+
 async def send_long(chat_id, text, reply_to=None):
     while text:
         part, text = text[:TG_LIMIT], text[TG_LIMIT:]
@@ -925,7 +939,7 @@ async def on_tg_message(msg):
         await tg_send(chat_id, "Бот работает. chat_id: %s\n\n%s" % (chat_id, HELP), msg.get("message_id"))
         return
     if text == "/check":
-        await tg_send(chat_id, await token_report(), msg.get("message_id"))
+        await tg_send(chat_id, await token_report() + "\n\n" + await groups_report(), msg.get("message_id"))
         return
     is_command = text in ("/help", "/kb", "/examples") or text.startswith(("/learn", "/forget", "/auto")) \
         or (text.lower().startswith("запомни") and not msg.get("reply_to_message"))
