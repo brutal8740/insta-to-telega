@@ -1,0 +1,200 @@
+"""Local end-to-end test: runs bot.py against fake Telegram and Meta servers.
+No real keys are used. Run: .venv/bin/python test_local.py
+"""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+from aiohttp import ClientSession, web
+
+MOCK_PORT, BOT_PORT = 9100, 9101
+TOKEN, SECRET, VERIFY, IGID, CHAT = "TEST:tg", "testsecret", "verifyword", "17841460213110167", "555"
+
+sent, graph_calls, updates = [], [], []
+next_id = [100]
+fail_graph = [False]
+
+
+async def m_tg(request):
+    method = request.match_info["method"]
+    body = await request.json() if request.can_read_body else {}
+    if method == "getUpdates":
+        for _ in range(20):
+            if updates:
+                batch = list(updates)
+                updates.clear()
+                return web.json_response({"ok": True, "result": batch})
+            await asyncio.sleep(0.05)
+        return web.json_response({"ok": True, "result": []})
+    if method == "sendMessage":
+        next_id[0] += 1
+        sent.append(dict(body, message_id=next_id[0]))
+        return web.json_response({"ok": True, "result": {"message_id": next_id[0]}})
+    return web.json_response({"ok": True, "result": True})
+
+
+async def m_graph(request):
+    body = await request.json() if request.can_read_body else None
+    graph_calls.append((request.method, request.match_info["path"], dict(request.query), body))
+    if fail_graph[0]:
+        return web.json_response({"error": {"message": "Outside of allowed window", "code": 10,
+                                            "error_subcode": 2534022}}, status=400)
+    if request.method == "GET":
+        return web.json_response({"username": "client1", "id": request.match_info["path"]})
+    return web.json_response({"id": "ok123"})
+
+
+def sign(raw):
+    return "sha256=" + hmac.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()
+
+
+async def wait_for(cond, what, t=5):
+    for _ in range(int(t / 0.05)):
+        if cond():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("timeout: " + what)
+
+
+def start_bot(db, chat_id):
+    env = dict(os.environ, IG_ACCESS_TOKEN="EAAtest", IG_USER_ID=IGID, IG_APP_SECRET=SECRET,
+               WEBHOOK_VERIFY_TOKEN=VERIFY, TG_BOT_TOKEN=TOKEN, TG_CHAT_ID=chat_id, PORT=str(BOT_PORT),
+               DB_PATH=db, GRAPH_API="http://127.0.0.1:%d/graph" % MOCK_PORT,
+               TG_API="http://127.0.0.1:%d/tg" % MOCK_PORT)
+    here = os.path.dirname(os.path.abspath(__file__))
+    return subprocess.Popen([sys.executable, os.path.join(here, "bot.py")], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+async def wait_up(http):
+    for _ in range(100):
+        try:
+            async with http.get("http://127.0.0.1:%d/" % BOT_PORT) as r:
+                return await r.text()
+        except Exception:
+            await asyncio.sleep(0.1)
+    raise AssertionError("bot did not start")
+
+
+def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000]):
+    mid[0] += 1
+    m = {"message_id": mid[0], "chat": {"id": int(chat)}, "text": text}
+    if reply_to:
+        m["reply_to_message"] = {"message_id": reply_to}
+    updates.append({"update_id": mid[0], "message": m})
+
+
+async def main():
+    app = web.Application()
+    app.router.add_post("/tg/bot%s/{method}" % TOKEN, m_tg)
+    app.router.add_route("*", "/graph/v23.0/{path:.*}", m_graph)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", MOCK_PORT).start()
+
+    tmp = tempfile.mkdtemp()
+    ok = []
+    bot = start_bot(os.path.join(tmp, "sub", "inbox.db"), CHAT)
+    base = "http://127.0.0.1:%d" % BOT_PORT
+    try:
+        async with ClientSession() as http:
+            assert await wait_up(http) == "alive"; ok.append("alive")
+
+            q = {"hub.mode": "subscribe", "hub.verify_token": VERIFY, "hub.challenge": "42"}
+            async with http.get(base + "/webhook", params=q) as r:
+                assert r.status == 200 and await r.text() == "42"
+            q["hub.verify_token"] = "wrong"
+            async with http.get(base + "/webhook", params=q) as r:
+                assert r.status == 403
+            ok.append("verify token")
+
+            async def post(payload, good=True):
+                raw = json.dumps(payload).encode()
+                h = {"X-Hub-Signature-256": sign(raw) if good else "sha256=00", "Content-Type": "application/json"}
+                async with http.post(base + "/webhook", data=raw, headers=h) as r:
+                    return r.status
+
+            dm = {"object": "instagram", "entry": [{"id": IGID, "messaging": [
+                {"sender": {"id": "9001"}, "recipient": {"id": IGID}, "timestamp": 1,
+                 "message": {"mid": "mid.1", "text": "Salom, iPhone 15 bormi?"}}]}]}
+            assert await post(dm, good=False) == 403; ok.append("bad signature refused")
+            assert await post(dm) == 200
+            await wait_for(lambda: len(sent) == 1, "dm forwarded")
+            assert "@client1" in sent[0]["text"] and "iPhone 15" in sent[0]["text"]
+            dm_tg = sent[0]["message_id"]; ok.append("dm -> telegram")
+
+            assert await post(dm) == 200  # Meta repeats the same event
+            echo = {"entry": [{"messaging": [{"sender": {"id": IGID}, "recipient": {"id": "9001"},
+                                              "message": {"mid": "mid.2", "text": "x", "is_echo": True}}]}]}
+            assert await post(echo) == 200
+            await asyncio.sleep(0.5)
+            assert len(sent) == 1; ok.append("duplicate and echo ignored")
+
+            cm = {"object": "instagram", "entry": [{"id": IGID, "changes": [{"field": "comments", "value": {
+                "id": "c77", "text": "Narxi qancha?", "from": {"id": "9002", "username": "buyer2"},
+                "media": {"id": "m1"}}}]}]}
+            assert await post(cm) == 200
+            await wait_for(lambda: len(sent) == 2, "comment forwarded")
+            assert "@buyer2" in sent[1]["text"]
+            cm_tg = sent[1]["message_id"]; ok.append("comment -> telegram")
+
+            tg_msg("Ha, bor", reply_to=dm_tg)
+            await wait_for(lambda: any(c[1].endswith("/messages") for c in graph_calls), "dm reply")
+            call = [c for c in graph_calls if c[1].endswith("/messages")][-1]
+            assert call[1] == IGID + "/messages" and call[3] == {"recipient": {"id": "9001"}, "message": {"text": "Ha, bor"}}
+            assert call[2]["access_token"] == "EAAtest"
+            await wait_for(lambda: "✅" in sent[-1]["text"], "dm confirmation"); ok.append("reply -> direct")
+
+            tg_msg("12 mln so'm", reply_to=cm_tg)
+            await wait_for(lambda: any(c[1] == "c77/replies" for c in graph_calls), "comment reply")
+            call = [c for c in graph_calls if c[1] == "c77/replies"][-1]
+            assert call[2]["message"] == "12 mln so'm"; ok.append("reply -> comment")
+
+            n = len(graph_calls)
+            tg_msg("/dm Directga yozdim", reply_to=cm_tg)
+            await wait_for(lambda: len(graph_calls) > n, "/dm reply")
+            assert graph_calls[-1][3] == {"recipient": {"comment_id": "c77"}, "message": {"text": "Directga yozdim"}}
+            ok.append("/dm -> private reply")
+
+            n = len(sent)
+            tg_msg("hack", reply_to=dm_tg, chat="999")
+            await asyncio.sleep(0.6)
+            assert len(sent) == n; ok.append("stranger ignored")
+
+            fail_graph[0] = True
+            tg_msg("late answer", reply_to=dm_tg)
+            await wait_for(lambda: "❌" in sent[-1]["text"], "error shown")
+            assert "2534022" in sent[-1]["text"]; ok.append("instagram error shown")
+            fail_graph[0] = False
+    finally:
+        bot.terminate()
+        out = bot.communicate(timeout=10)[0].decode()
+
+    # second run: TG_CHAT_ID empty -> bot tells chat_id
+    sent.clear()
+    bot = start_bot(os.path.join(tmp, "inbox2.db"), "")
+    try:
+        async with ClientSession() as http:
+            await wait_up(http)
+            await asyncio.sleep(1.5)  # let the first bot's unfinished long poll on the fake server expire
+            tg_msg("/start", chat="777")
+            await wait_for(lambda: sent and "777" in sent[-1]["text"], "chat id answer")
+            ok.append("empty TG_CHAT_ID -> shows chat_id")
+    finally:
+        bot.terminate()
+        out += bot.communicate(timeout=10)[0].decode()
+
+    await runner.cleanup()
+    errors = [l for l in out.splitlines() if "Traceback" in l or "ERROR" in l]
+    print("\n".join("OK  " + x for x in ok))
+    print("bot errors:", errors)
+    assert not errors
+
+
+asyncio.run(main())
