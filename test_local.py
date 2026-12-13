@@ -312,7 +312,7 @@ async def main():
             assert "11 500 000" in b["system"][0]["text"] and b["output_config"]["format"]["type"] == "json_schema"
             assert "Salom" in b["messages"][-1]["content"] and "narxi" in b["messages"][-1]["content"]
             assert ig_msgs("7001")[0][3]["message"]["text"].startswith("iPhone 15 128GB")
-            await wait_for(lambda: "🤖 Бот ответил" in sent[-1]["text"], "owner sees auto reply")
+            await wait_for(lambda: "БОТ ОТВЕТИЛ" in sent[-1]["text"] and sent[-1].get("parse_mode") == "HTML", "owner sees auto reply")
             bot_ans = sent[-1]["message_id"]; ok.append("AI: DM auto reply (two messages -> one answer)")
 
             tg_msg("iPhone 15 128GB 11 500 000 so'm, rassrochka ham bor", reply_to=bot_ans)
@@ -323,12 +323,12 @@ async def main():
             await post4(dm4("7001", "a3", "Rahmat"))
             await asyncio.sleep(1.0)
             assert len(claude_calls) == n; ok.append("AI: quiet after a human reply")
-            cust_msg = [m for m in sent if m["text"].startswith("💬") and "Rahmat" in m["text"]][-1]["message_id"]
+            cust_msg = [m for m in sent if m["text"].startswith("<b>💬") and "Rahmat" in m["text"]][-1]["message_id"]
             tg_msg("/bot", reply_to=cust_msg)
             await wait_for(lambda: "снова отвечает" in sent[-1]["text"], "/bot")
 
             await post4(dm4("7002", "b1", "kredit qilib beraszmi?"))
-            await wait_for(lambda: len(claude_calls) == n + 1 and "Нужен человек" in sent[-1]["text"], "need human")
+            await wait_for(lambda: len(claude_calls) == n + 1 and "НУЖЕН ОПЕРАТОР" in sent[-1]["text"] and "НУЖЕН ЧЕЛОВЕК" in sent[-2]["text"], "need human")
             assert "rassrochka ham bor" in claude_calls[-1]["body"]["system"][0]["text"]  # example in prompt
             ok.append("AI: need_human alert, example used in prompt")
 
@@ -365,12 +365,12 @@ async def main():
             await post4(cmt(20, "rangi bormi?", "904", media="m3"))
             await post4(cmt(21, "yana savol", "904", media="m3"))
             await post4(cmt(22, "uchinchi savol", "904", media="m3"))
-            await wait_for(lambda: "уже ответил сегодня" in sent[-1]["text"], "per-author limit")
+            await wait_for(lambda: any("уже ответил сегодня" in m["text"] for m in sent[-4:]), "per-author limit")
             ok.append("comments: per-post and per-person limits, replies differ")
 
             claude_mode[0] = "error"
             await post4(dm4("7004", "d1", "salom"))
-            await wait_for(lambda: "Автоответ" in sent[-1]["text"] and "не сработал" in sent[-1]["text"], "ai error")
+            await wait_for(lambda: "НЕ СРАБОТАЛ" in sent[-2]["text"] and "НУЖЕН ОПЕРАТОР" in sent[-1]["text"], "ai error")
             claude_mode[0] = "ok"; ok.append("AI: error reported to owner")
 
             n = len(sent)
@@ -412,7 +412,8 @@ async def main():
     F = "-100888"
     bot = start_bot(os.path.join(tmp, "inbox6.db"), F, extra={
         "ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d/claude" % MOCK_PORT,
-        "AUTO_DELAY": "0.3", "COMMENT_DELAY_MIN": "0", "COMMENT_DELAY_MAX": "0.1"})
+        "AUTO_DELAY": "0.3", "COMMENT_DELAY_MIN": "0", "COMMENT_DELAY_MAX": "0.1",
+        "TG_ALERT_CHAT_ID": "-100777"})
     try:
         async with ClientSession() as http:
             async def post6(payload):
@@ -425,7 +426,7 @@ async def main():
             dm = lambda mid, t: {"entry": [{"messaging": [{"sender": {"id": "7101"}, "recipient": {"id": IGID},
                                                             "message": {"mid": mid, "text": t}}]}]}
             await post6(dm("t1", "Salom, narxi qancha?"))
-            await wait_for(lambda: any("🤖 Бот" in m["text"] for m in sent), "auto reply in topic")
+            await wait_for(lambda: any("БОТ ОТВЕТИЛ" in m["text"] for m in sent), "auto reply in topic")
             assert [t[0] for t in topics] == ["💬 @client1"], topics
             th = topics[0][1]
             dm_msgs = [m for m in sent if m.get("message_thread_id") == th]
@@ -449,9 +450,37 @@ async def main():
             assert len(sent) == n; ok.append("topics: emoji comments not sent to the group")
             await post6(cmt(2, "kredit bormi?"))
             await wait_for(lambda: any(t[0].startswith("🗨") for t in topics), "post topic")
-            await wait_for(lambda: any("Нужен человек" in m["text"] and "t.me/c/888/" in m["text"]
+            await wait_for(lambda: any("НУЖЕН ОПЕРАТОР" in m["text"] and "t.me/c/888/" in json.dumps(m.get("reply_markup"))
                                        and "message_thread_id" not in m for m in sent), "alert in General")
             ok.append("topics: post topic, 'need a human' alert with a link in General")
+
+            A = "-100777"
+            assert any(m["chat_id"] == A and "НУЖЕН ОПЕРАТОР" in m["text"] for m in sent)
+            ok.append("operators: alert goes to the operators' group")
+
+            def press(data, m, thread):
+                next_id[0] += 1
+                updates.append({"update_id": next_id[0], "callback_query": {"id": "cb%d" % next_id[0], "data": data,
+                    "message": {"message_id": m["message_id"], "chat": {"id": int(F)},
+                                "is_topic_message": True, "message_thread_id": thread}}})
+            botmsg = [m for m in sent if "БОТ ОТВЕТИЛ" in m["text"] and m.get("message_thread_id") == th][-1]
+            press("fix", botmsg, th)
+            await wait_for(lambda: "ИСПРАВИТЬ" in sent[-1]["text"], "fix prompt")
+            n = len(graph_calls)
+            tg_msg("To'g'ri javob", reply_to=sent[-1]["message_id"], chat=F, kind="supergroup", thread=th)
+            await wait_for(lambda: any("Запомнил" in m["text"] for m in sent[-2:]), "fix learned")
+            assert graph_calls[n][3]["message"]["text"] == "To'g'ri javob"
+            press("own", botmsg, th)
+            await wait_for(lambda: "ОТВЕЧАЕТЕ ВЫ" in sent[-1]["text"], "own")
+            cm = [m for m in sent if "КОММЕНТ" in m["text"] and "kredit" in m["text"]][-1]
+            press("pm", cm, cm["message_thread_id"])
+            await wait_for(lambda: "В ДИРЕКТ" in sent[-1]["text"], "pm prompt")
+            n = len(graph_calls)
+            tg_msg("Batafsil yozdim", reply_to=sent[-1]["message_id"], chat=F, kind="supergroup",
+                   thread=cm["message_thread_id"])
+            await wait_for(lambda: len(graph_calls) > n, "pm sent")
+            assert graph_calls[n][3]["recipient"] == {"comment_id": "f2"}, graph_calls[n]
+            ok.append("buttons: fix (learns), own (pause), pm (private reply)")
 
             dead_topics.add(th)
             await post6(dm("t3", "yana savol"))
