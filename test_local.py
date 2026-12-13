@@ -450,7 +450,7 @@ async def main():
             assert len(sent) == n; ok.append("topics: emoji comments not sent to the group")
             await post6(cmt(2, "kredit bormi?"))
             await wait_for(lambda: any(t[0].startswith("🗨") for t in topics), "post topic")
-            await wait_for(lambda: any("НУЖЕН ОПЕРАТОР" in m["text"] and "t.me/c/888/" in json.dumps(m.get("reply_markup"))
+            await wait_for(lambda: any("НУЖЕН ОПЕРАТОР" in m["text"] and "reply_markup" not in m and "href" not in m["text"]
                                        and "message_thread_id" not in m for m in sent), "alert in General")
             ok.append("topics: post topic, 'need a human' alert with a link in General")
 

@@ -465,8 +465,8 @@ async def alert(text, thread=None, link=None):
     target = TG_ALERT_CHAT_ID or TG_CHAT_ID
     if not target:
         return
-    buttons = [[("Открыть переписку →", topic_link(thread))]] if thread else None
-    msg_id = await tg_send(target, text, html=True, buttons=buttons)
+    text += "\n<i>↩️ Реплай на это сообщение — ответ уйдёт клиенту.</i>"
+    msg_id = await tg_send(target, text, html=True)
     if msg_id and link:
         link_save(msg_id, *link)  # a reply to the alert also goes to the customer
 
@@ -592,7 +592,7 @@ async def report_auto(reply, need, err, kind, ig_id, who, question, where, topic
     if err and not reply:
         _, thread = await post("<b>⚠️ АВТООТВЕТ НЕ СРАБОТАЛ</b>\n<i>%s</i>\nОтветьте сами." % h(err), **post_kw(topic))
         await alert("<b>⚠️ НУЖЕН ОПЕРАТОР · %s</b>\n<i>%s, бот не смог ответить</i>\n%s"
-                    % (who_html(who), what, quote(question)), thread, (kind, ig_id, who))
+                    % (h(who), what, quote(question)), thread, (kind, ig_id, who))
         return
     head = "<b>🙋 НУЖЕН ЧЕЛОВЕК</b>\n" if need else ""
     if kind == "dm":
@@ -608,7 +608,7 @@ async def report_auto(reply, need, err, kind, ig_id, who, question, where, topic
         DB.commit()
     if need:
         await alert("<b>🙋 НУЖЕН ОПЕРАТОР · %s</b>\n<i>%s</i>\n%s<i>Бот ответил:</i>\n%s"
-                    % (who_html(who), what, quote(question), quote(reply)), thread, (kind, ig_id, who))
+                    % (h(who), what, quote(question), quote(reply)), thread, (kind, ig_id, who))
 
 
 async def auto_reply_dm(sender, who, mid):
