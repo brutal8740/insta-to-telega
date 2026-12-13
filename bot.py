@@ -22,11 +22,21 @@ import time
 from aiohttp import ClientSession, ClientTimeout, web
 
 # ---------------------------------------------------------------- settings
-IG_ACCESS_TOKEN = os.environ.get("IG_ACCESS_TOKEN", "").strip()
+def clean_token(value):
+    """Remove what people paste by accident: quotes, spaces, line breaks, 'Bearer', 'NAME='."""
+    v = (value or "").strip()
+    if "=" in v and v.split("=", 1)[0].strip().upper() in ("IG_ACCESS_TOKEN", "TG_BOT_TOKEN", "ACCESS_TOKEN"):
+        v = v.split("=", 1)[1]
+    if v.lower().startswith("bearer "):
+        v = v[7:]
+    return "".join(v.split()).strip("\"'`«»“”")
+
+
+IG_ACCESS_TOKEN = clean_token(os.environ.get("IG_ACCESS_TOKEN", ""))
 IG_USER_ID = os.environ.get("IG_USER_ID", "").strip()
 IG_APP_SECRET = os.environ.get("IG_APP_SECRET", "").strip()
 WEBHOOK_VERIFY_TOKEN = os.environ.get("WEBHOOK_VERIFY_TOKEN", "").strip()
-TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_BOT_TOKEN = clean_token(os.environ.get("TG_BOT_TOKEN", ""))
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 DB_PATH = os.environ.get("DB_PATH", "inbox.db").strip()
@@ -289,6 +299,27 @@ async def send_reply(link, text):
     return ok, data, "ответом под комментарием %s" % who
 
 
+async def token_report():
+    """Explain the state of IG_ACCESS_TOKEN without showing it."""
+    t = IG_ACCESS_TOKEN
+    lines = ["Проверка токена Instagram (сам токен не показывается):"]
+    if not t:
+        return lines[0] + "\n❌ IG_ACCESS_TOKEN пустой."
+    lines.append("• длина: %d символов" % len(t))
+    lines.append("• начинается на EAA: %s" % ("да" if t.startswith("EAA") else "НЕТ, начало: %s…" % t[:3]))
+    bad = sorted(set(c for c in t if not (c.isalnum() and c.isascii()) and c not in "-_.|"))
+    lines.append("• лишние символы: %s" % (" ".join(repr(c) for c in bad) if bad else "нет"))
+    try:
+        ok, data = await graph("GET", IG_USER_ID or "me", {"fields": "id,username"})
+    except Exception as e:
+        ok, data = False, {"error": {"message": str(e)}}
+    if ok:
+        lines.append("✅ Instagram принял токен: @%s" % data.get("username", "?"))
+    else:
+        lines.append("❌ Instagram не принял токен: %s" % graph_error(data))
+    return "\n".join(lines)
+
+
 async def on_tg_message(msg):
     chat_id = str((msg.get("chat") or {}).get("id", ""))
     text = (msg.get("text") or "").strip()
@@ -298,7 +329,11 @@ async def on_tg_message(msg):
     if chat_id != TG_CHAT_ID:
         return  # strangers are ignored
     if text in ("/start", "/id"):
-        await tg_send(chat_id, "Бот работает. chat_id: %s" % chat_id, msg.get("message_id"))
+        await tg_send(chat_id, "Бот работает. chat_id: %s\n/check — проверить токен Instagram." % chat_id,
+                      msg.get("message_id"))
+        return
+    if text == "/check":
+        await tg_send(chat_id, await token_report(), msg.get("message_id"))
         return
     reply = msg.get("reply_to_message")
     if not reply:

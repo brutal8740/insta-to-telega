@@ -63,7 +63,7 @@ async def wait_for(cond, what, t=5):
 
 
 def start_bot(db, chat_id):
-    env = dict(os.environ, IG_ACCESS_TOKEN="EAAtest", IG_USER_ID=IGID, IG_APP_SECRET=SECRET,
+    env = dict(os.environ, IG_ACCESS_TOKEN=' "EAAtest"\n', IG_USER_ID=IGID, IG_APP_SECRET=SECRET,
                WEBHOOK_VERIFY_TOKEN=VERIFY, TG_BOT_TOKEN=TOKEN, TG_CHAT_ID=chat_id, PORT=str(BOT_PORT),
                DB_PATH=db, GRAPH_API="http://127.0.0.1:%d/graph" % MOCK_PORT,
                TG_API="http://127.0.0.1:%d/tg" % MOCK_PORT)
@@ -166,6 +166,10 @@ async def main():
             tg_msg("hack", reply_to=dm_tg, chat="999")
             await asyncio.sleep(0.6)
             assert len(sent) == n; ok.append("stranger ignored")
+
+            tg_msg("/check")
+            await wait_for(lambda: "Instagram" in sent[-1]["text"] and "@" in sent[-1]["text"], "/check")
+            assert "EAAtest" not in sent[-1]["text"] and "✅" in sent[-1]["text"]; ok.append("/check, token hidden, quotes cleaned")
 
             fail_graph[0] = True
             tg_msg("late answer", reply_to=dm_tg)
