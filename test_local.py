@@ -57,6 +57,27 @@ async def m_refresh(request):
     return web.json_response({"access_token": "IGAAnew", "token_type": "bearer", "expires_in": 5184000})
 
 
+claude_calls = []
+claude_mode = ["ok"]
+
+
+async def m_claude(request):
+    body = await request.json()
+    claude_calls.append({"body": body, "headers": dict(request.headers)})
+    if claude_mode[0] == "error":
+        return web.json_response({"type": "error", "error": {"type": "invalid_request_error",
+                                                             "message": "test error"}}, status=400)
+    last = body["messages"][-1]["content"]
+    if "kredit" in last:
+        out = {"reply": "Menejer tez orada javob beradi.", "need_human": True}
+    else:
+        out = {"reply": "iPhone 15 128GB — 11 500 000 so'm.", "need_human": False}
+    return web.json_response({"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
+                              "content": [{"type": "text", "text": json.dumps(out)}],
+                              "stop_reason": "end_turn", "stop_sequence": None,
+                              "usage": {"input_tokens": 10, "output_tokens": 5}})
+
+
 def sign(raw):
     return "sha256=" + hmac.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()
 
@@ -73,7 +94,8 @@ def start_bot(db, chat_id, token=' "EAAtest"\n', extra=None):
     env = dict(os.environ, IG_ACCESS_TOKEN=token, IG_USER_ID=IGID, IG_APP_SECRET=SECRET,
                WEBHOOK_VERIFY_TOKEN=VERIFY, TG_BOT_TOKEN=TOKEN, TG_CHAT_ID=chat_id, PORT=str(BOT_PORT),
                DB_PATH=db, GRAPH_API="http://127.0.0.1:%d/graph" % MOCK_PORT,
-               TG_API="http://127.0.0.1:%d/tg" % MOCK_PORT, **(extra or {}))
+               TG_API="http://127.0.0.1:%d/tg" % MOCK_PORT)
+    env.update({"ANTHROPIC_API_KEY": ""}, **(extra or {}))
     here = os.path.dirname(os.path.abspath(__file__))
     return subprocess.Popen([sys.executable, os.path.join(here, "bot.py")], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -101,6 +123,7 @@ async def main():
     app = web.Application()
     app.router.add_post("/tg/bot%s/{method}" % TOKEN, m_tg)
     app.router.add_get("/graph/refresh_access_token", m_refresh)
+    app.router.add_post("/claude/v1/messages", m_claude)
     app.router.add_route("*", "/graph/v23.0/{path:.*}", m_graph)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -226,6 +249,88 @@ async def main():
             tg_msg("/check")
             await wait_for(lambda: "IGAA" in sent[-1]["text"], "IGAA /check")
             assert "IGAAnew" not in sent[-1]["text"] and "✅ messages" in sent[-1]["text"]; ok.append("IGAA: /check")
+    finally:
+        bot.terminate()
+        out += bot.communicate(timeout=10)[0].decode()
+
+    # fourth run: auto-replies with Claude (fake Claude server)
+    sent.clear(); graph_calls.clear()
+    bot = start_bot(os.path.join(tmp, "inbox4.db"), CHAT, extra={
+        "ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d/claude" % MOCK_PORT,
+        "AUTO_DELAY": "0.4"})
+
+    async def post4(payload):
+        raw = json.dumps(payload).encode()
+        async with http.post("http://127.0.0.1:%d/webhook" % BOT_PORT, data=raw,
+                             headers={"X-Hub-Signature-256": sign(raw)}) as r:
+            assert r.status == 200
+
+    def dm4(sender, mid, text):
+        return {"entry": [{"messaging": [{"sender": {"id": sender}, "recipient": {"id": IGID},
+                                          "message": {"mid": mid, "text": text}}]}]}
+
+    def ig_msgs(to):
+        return [c for c in graph_calls if c[1] == IGID + "/messages" and c[3]["recipient"].get("id") == to]
+
+    try:
+        async with ClientSession() as http:
+            await wait_up(http)
+            await asyncio.sleep(1.5)
+            tg_msg("/learn iPhone 15 128GB — 11 500 000 so'm, qora va ko'k")
+            await wait_for(lambda: sent and "Запомнил" in sent[-1]["text"], "learn")
+            tg_msg("/kb")
+            await wait_for(lambda: "11 500 000" in sent[-1]["text"], "kb list"); ok.append("AI: /learn and /kb")
+
+            await post4(dm4("7001", "a1", "Salom"))
+            await post4(dm4("7001", "a2", "iPhone 15 narxi qancha?"))
+            await wait_for(lambda: ig_msgs("7001"), "auto reply sent")
+            await asyncio.sleep(0.6)
+            assert len(claude_calls) == 1, len(claude_calls)  # two quick messages -> one answer
+            call = claude_calls[0]
+            b = call["body"]
+            assert b["model"] == "claude-opus-5-5" and b["fallbacks"] == "default"
+            assert "server-side-fallback-2026-07-01" in call["headers"].get("anthropic-beta", "")
+            assert "11 500 000" in b["system"][0]["text"] and b["output_config"]["format"]["type"] == "json_schema"
+            assert "Salom" in b["messages"][-1]["content"] and "narxi" in b["messages"][-1]["content"]
+            assert ig_msgs("7001")[0][3]["message"]["text"].startswith("iPhone 15 128GB")
+            await wait_for(lambda: "🤖 Бот ответил" in sent[-1]["text"], "owner sees auto reply")
+            bot_ans = sent[-1]["message_id"]; ok.append("AI: DM auto reply (two messages -> one answer)")
+
+            tg_msg("iPhone 15 128GB 11 500 000 so'm, rassrochka ham bor", reply_to=bot_ans)
+            await wait_for(lambda: "Запомнил как правильный ответ" in sent[-1]["text"], "correction saved")
+            assert len(ig_msgs("7001")) == 2; ok.append("AI: correction sent and saved as example")
+
+            n = len(claude_calls)
+            await post4(dm4("7001", "a3", "Rahmat"))
+            await asyncio.sleep(1.0)
+            assert len(claude_calls) == n; ok.append("AI: quiet after a human reply")
+            cust_msg = [m for m in sent if m["text"].startswith("💬") and "Rahmat" in m["text"]][-1]["message_id"]
+            tg_msg("/bot", reply_to=cust_msg)
+            await wait_for(lambda: "снова отвечает" in sent[-1]["text"], "/bot")
+
+            await post4(dm4("7002", "b1", "kredit qilib beraszmi?"))
+            await wait_for(lambda: len(claude_calls) == n + 1 and "Нужен человек" in sent[-1]["text"], "need human")
+            assert "rassrochka ham bor" in claude_calls[-1]["body"]["system"][0]["text"]  # example in prompt
+            ok.append("AI: need_human alert, example used in prompt")
+
+            cm = {"entry": [{"changes": [{"field": "comments", "value": {
+                "id": "c90", "text": "narxi?", "from": {"id": "7003", "username": "ali"}, "media": {"id": "m1"}}}]}]}
+            await post4(cm)
+            await wait_for(lambda: any(c[1] == "c90/replies" for c in graph_calls), "comment auto reply")
+            assert claude_calls[-1]["body"]["messages"][-1]["content"].startswith("[Public comment")
+            ok.append("AI: comment auto reply")
+
+            claude_mode[0] = "error"
+            await post4(dm4("7004", "d1", "salom"))
+            await wait_for(lambda: "Автоответ" in sent[-1]["text"] and "не сработал" in sent[-1]["text"], "ai error")
+            claude_mode[0] = "ok"; ok.append("AI: error reported to owner")
+
+            tg_msg("/auto off")
+            await wait_for(lambda: "выключены" in sent[-1]["text"], "auto off")
+            n = len(claude_calls)
+            await post4(dm4("7005", "e1", "narxi?"))
+            await asyncio.sleep(1.0)
+            assert len(claude_calls) == n; ok.append("AI: /auto off")
     finally:
         bot.terminate()
         out += bot.communicate(timeout=10)[0].decode()

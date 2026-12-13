@@ -21,6 +21,8 @@ import time
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+import ai
+
 # ---------------------------------------------------------------- settings
 def clean_token(value):
     """Remove what people paste by accident: quotes, spaces, line breaks, 'Bearer', 'NAME='."""
@@ -57,6 +59,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("bot")
 
 TG_LIMIT = 4000  # Telegram allows 4096 characters per message
+# Auto-replies: wait a little so that several quick messages get one answer (seconds).
+AUTO_DELAY = float(os.environ.get("AUTO_DELAY", "8"))
+PAUSE_AFTER_HUMAN = 60 * 60  # after a manual reply the bot keeps quiet with this customer for an hour
+MAX_AUTO_PER_DAY = 30        # per customer, protection from loops and spam
 
 
 # ---------------------------------------------------------------- database
@@ -76,6 +82,12 @@ def db_open():
     con.execute("CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, created INTEGER)")
     con.execute("CREATE TABLE IF NOT EXISTS names (ig_id TEXT PRIMARY KEY, name TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS kb (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, created INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS examples (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " question TEXT, answer TEXT, created INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " ig_id TEXT, role TEXT, text TEXT, ts INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS botans (tg_msg_id INTEGER PRIMARY KEY, question TEXT)")
     con.commit()
     return con
 
@@ -88,6 +100,62 @@ def kv_get(k, default=None):
 def kv_set(k, v):
     DB.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, str(v)))
     DB.commit()
+
+
+# ---------------------------------------------------------------- knowledge for auto-replies
+def kb_all():
+    return DB.execute("SELECT id, text FROM kb ORDER BY id").fetchall()
+
+
+def kb_add(text):
+    cur = DB.execute("INSERT INTO kb (text, created) VALUES (?,?)", (text, int(time.time())))
+    DB.commit()
+    return cur.lastrowid
+
+
+def examples_all():
+    return DB.execute("SELECT id, question, answer FROM examples ORDER BY id").fetchall()
+
+
+def example_add(question, answer):
+    cur = DB.execute("INSERT INTO examples (question, answer, created) VALUES (?,?,?)",
+                     (question, answer, int(time.time())))
+    DB.commit()
+    return cur.lastrowid
+
+
+def history_add(ig_id, role, text):
+    DB.execute("INSERT INTO history (ig_id, role, text, ts) VALUES (?,?,?,?)",
+               (ig_id, role, text, int(time.time())))
+    DB.commit()
+
+
+def history_get(ig_id, limit=20):
+    rows = DB.execute("SELECT role, text FROM history WHERE ig_id=? ORDER BY id DESC LIMIT ?",
+                      (ig_id, limit)).fetchall()
+    return list(reversed(rows))
+
+
+def auto_on():
+    return ai.enabled() and kv_get("auto", "1") == "1"
+
+
+def paused(ig_id):
+    return time.time() < float(kv_get("pause:" + ig_id, "0") or 0)
+
+
+def pause(ig_id, seconds=PAUSE_AFTER_HUMAN):
+    kv_set("pause:" + ig_id, time.time() + seconds)
+
+
+def count_today(ig_id):
+    """Count one more auto-reply for this customer today; False when the daily limit is reached."""
+    key = "cnt:%s:%s" % (ig_id, time.strftime("%Y%m%d", time.gmtime(time.time() + 5 * 3600)))
+    n = int(kv_get(key, "0") or 0)
+    if n >= MAX_AUTO_PER_DAY:
+        return False
+    kv_set(key, n + 1)
+    return True
 
 
 DB = None
@@ -227,6 +295,11 @@ async def on_messaging(ev):
     text = "💬 Директ от %s\n\n%s" % (who, "\n".join(p for p in (body, extra) if p) or "(без текста)")
     text += "\n\n↩️ Ответьте реплаем — ответ уйдёт в директ."
     await forward(text, "dm", sender, who)
+    customer_text = "\n".join(p for p in (body, "[вложение: %s]" % extra if extra else "") if p)
+    history_add(sender, "user", customer_text or "(без текста)")
+    if auto_on() and not paused(sender):
+        LATEST[sender] = mid
+        asyncio.ensure_future(auto_reply_dm(sender, who, mid))
 
 
 async def on_comment(value):
@@ -246,6 +319,61 @@ async def on_comment(value):
         text += "\n\nПост: %s" % media
     text += "\n\n↩️ Реплай — публичный ответ.\n↩️ Реплай «/dm текст» — личное сообщение автору."
     await forward(text, "comment", cid, who)
+    if auto_on() and value.get("text") and count_today("c" + str(author.get("id", cid))):
+        asyncio.ensure_future(auto_reply_comment(cid, who, value.get("text")))
+
+
+LATEST = {}  # customer id -> id of the newest message (several quick messages get one answer)
+
+
+async def report_auto(reply, need, err, kind, ig_id, who, question, where):
+    """Show the owner in Telegram what the bot did."""
+    if not TG_CHAT_ID:
+        return
+    if err and not reply:
+        await tg_send(TG_CHAT_ID, "⚠️ Автоответ %s не сработал (%s). Ответьте сами реплаем на сообщение клиента."
+                      % (who, err))
+        return
+    head = "🙋 Нужен человек! " if need else ""
+    text = "%s🤖 Бот ответил %s %s:\n\n%s\n\n↩️ Реплай на это сообщение — исправить: ваш текст уйдёт клиенту, " \
+           "а бот запомнит его как правильный ответ." % (head, where, who, reply)
+    msg_id = await tg_send(TG_CHAT_ID, text)
+    if msg_id:
+        link_save(msg_id, kind, ig_id, who)
+        DB.execute("INSERT OR REPLACE INTO botans VALUES (?,?)", (msg_id, question))
+        DB.commit()
+
+
+async def auto_reply_dm(sender, who, mid):
+    await asyncio.sleep(AUTO_DELAY)
+    if LATEST.get(sender) != mid or paused(sender) or not auto_on():
+        return  # a newer message will be answered, or a human took over
+    if not count_today(sender):
+        return
+    history = history_get(sender)
+    question = "\n".join(t for r, t in history[-3:] if r == "user")
+    ex = [(q, a) for _, q, a in examples_all()]
+    reply, need, err = await ai.answer(kb_all(), ex, history, "dm")
+    if reply and LATEST.get(sender) == mid and not paused(sender):
+        ok, data = await graph("POST", "%s/messages" % sender_path(),
+                               body={"recipient": {"id": sender}, "message": {"text": reply}})
+        if not ok:
+            reply, err = None, "Instagram: " + graph_error(data)
+        else:
+            history_add(sender, "assistant", reply)
+    elif reply:
+        return
+    await report_auto(reply, need, err, "dm", sender, who, question, "в директ")
+
+
+async def auto_reply_comment(cid, who, text):
+    ex = [(q, a) for _, q, a in examples_all()]
+    reply, need, err = await ai.answer(kb_all(), ex, [("user", text)], "comment")
+    if reply:
+        ok, data = await graph("POST", "%s/replies" % cid, params={"message": reply})
+        if not ok:
+            reply, err = None, "Instagram: " + graph_error(data)
+    await report_auto(reply, need, err, "comment", cid, who, text, "под комментарием")
 
 
 async def handle_event(payload):
@@ -362,6 +490,69 @@ async def token_report():
     return "\n".join(lines)
 
 
+HELP = """Команды:
+/learn текст — научить бота факту (цена, наличие, рассрочка, адрес…). Можно несколько строк.
+   Также работает: «запомни …»
+/kb — что бот знает (с номерами)
+/forget 3 — забыть факт №3
+/examples — примеры правильных ответов
+/forgetex 3 — забыть пример №3
+/auto on | /auto off — включить или выключить автоответы
+/check — проверить токен Instagram
+
+Исправить бота: реплай на сообщение «🤖 Бот ответил…» — ваш текст уйдёт клиенту и станет примером.
+Ответили клиенту сами — бот молчит с ним 1 час. Реплай «/bot» на сообщение клиента — бот снова отвечает ему."""
+
+
+async def send_long(chat_id, text, reply_to=None):
+    while text:
+        part, text = text[:TG_LIMIT], text[TG_LIMIT:]
+        await tg_send(chat_id, part, reply_to)
+        reply_to = None
+
+
+async def teach_command(chat_id, text, mid):
+    low = text.lower()
+    if text == "/help":
+        await tg_send(chat_id, HELP, mid)
+    elif text.startswith("/learn") or low.startswith("запомни"):
+        fact = text[6:] if text.startswith("/learn") else text[7:]
+        fact = fact.lstrip(" :,-—\n").strip()
+        if not fact:
+            await tg_send(chat_id, "Напишите факт после /learn, например:\n/learn iPhone 15 128GB — 11 500 000 сум, "
+                                   "есть чёрный и синий", mid)
+            return
+        n = kb_add(fact)
+        await tg_send(chat_id, "📚 Запомнил (факт %d). Всего фактов: %d." % (n, len(kb_all())), mid)
+    elif text == "/kb":
+        rows = kb_all()
+        await send_long(chat_id, "📚 Что знает бот:\n\n" + "\n".join("%d. %s" % r for r in rows)
+                        if rows else "Бот пока ничего не знает. Научите: /learn текст", mid)
+    elif text == "/examples":
+        rows = examples_all()
+        await send_long(chat_id, "\n\n".join("%d. Клиент: %s\nОтвет: %s" % r for r in rows)
+                        if rows else "Примеров пока нет. Они появляются, когда вы исправляете ответ бота.", mid)
+    elif text.startswith("/forgetex"):
+        n = text[9:].strip()
+        cur = DB.execute("DELETE FROM examples WHERE id=?", (int(n) if n.isdigit() else -1,))
+        DB.commit()
+        await tg_send(chat_id, "🗑 Пример %s удалён." % n if cur.rowcount else "Нет примера с таким номером.", mid)
+    elif text.startswith("/forget"):
+        n = text[7:].strip()
+        cur = DB.execute("DELETE FROM kb WHERE id=?", (int(n) if n.isdigit() else -1,))
+        DB.commit()
+        await tg_send(chat_id, "🗑 Факт %s забыт." % n if cur.rowcount else "Нет факта с таким номером. Список: /kb", mid)
+    elif text.startswith("/auto"):
+        arg = text[5:].strip().lower()
+        if arg in ("on", "off"):
+            kv_set("auto", "1" if arg == "on" else "0")
+        if not ai.enabled():
+            state = "выключены: в Railway нет ключа ANTHROPIC_API_KEY"
+        else:
+            state = "включены ✅" if auto_on() else "выключены ⏸"
+        await tg_send(chat_id, "Автоответы %s.\n/auto on — включить, /auto off — выключить." % state, mid)
+
+
 async def on_tg_message(msg):
     chat_id = str((msg.get("chat") or {}).get("id", ""))
     text = (msg.get("text") or "").strip()
@@ -371,11 +562,15 @@ async def on_tg_message(msg):
     if chat_id != TG_CHAT_ID:
         return  # strangers are ignored
     if text in ("/start", "/id"):
-        await tg_send(chat_id, "Бот работает. chat_id: %s\n/check — проверить токен Instagram." % chat_id,
-                      msg.get("message_id"))
+        await tg_send(chat_id, "Бот работает. chat_id: %s\n\n%s" % (chat_id, HELP), msg.get("message_id"))
         return
     if text == "/check":
         await tg_send(chat_id, await token_report(), msg.get("message_id"))
+        return
+    is_command = text in ("/help", "/kb", "/examples") or text.startswith(("/learn", "/forget", "/auto")) \
+        or (text.lower().startswith("запомни") and not msg.get("reply_to_message"))
+    if is_command:
+        await teach_command(chat_id, text, msg.get("message_id"))
         return
     reply = msg.get("reply_to_message")
     if not reply:
@@ -384,6 +579,10 @@ async def on_tg_message(msg):
                           msg.get("message_id"))
         return
     link = link_get(reply.get("message_id"))
+    if link and text == "/bot":
+        kv_set("pause:" + link[1], "0")
+        await tg_send(chat_id, "🤖 Бот снова отвечает %s сам." % link[2], msg.get("message_id"))
+        return
     if not link:
         await tg_send(chat_id, "Не знаю, кому ответить: реплайте на сообщение бота с директом или комментарием.",
                       msg.get("message_id"))
@@ -396,6 +595,14 @@ async def on_tg_message(msg):
     except Exception as e:
         ok, data, where = False, {"error": {"message": str(e)}}, ""
     if ok:
+        kind, ig_id = link[0], link[1]
+        if kind == "dm":
+            history_add(ig_id, "assistant", text)
+            pause(ig_id)
+        row = DB.execute("SELECT question FROM botans WHERE tg_msg_id=?", (reply.get("message_id"),)).fetchone()
+        if row and row[0] and not text.startswith("/dm"):
+            n = example_add(row[0], text)
+            where += "\n📚 Запомнил как правильный ответ (пример %d)." % n
         sent = await tg_send(chat_id, "✅ Отправлено %s" % where, msg.get("message_id"))
         if sent:
             link_save(sent, *link)  # a reply to the confirmation also works
