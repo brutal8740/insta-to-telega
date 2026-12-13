@@ -45,9 +45,16 @@ async def m_graph(request):
     if fail_graph[0]:
         return web.json_response({"error": {"message": "Outside of allowed window", "code": 10,
                                             "error_subcode": 2534022}}, status=400)
+    if request.method == "GET" and request.match_info["path"] == "me":
+        return web.json_response({"user_id": IGID, "id": "app-scoped-1", "username": "inplus.mobile.uz"})
     if request.method == "GET":
         return web.json_response({"username": "client1", "id": request.match_info["path"]})
     return web.json_response({"id": "ok123"})
+
+
+async def m_refresh(request):
+    graph_calls.append(("GET", "refresh_access_token", dict(request.query), None))
+    return web.json_response({"access_token": "IGAAnew", "token_type": "bearer", "expires_in": 5184000})
 
 
 def sign(raw):
@@ -62,11 +69,11 @@ async def wait_for(cond, what, t=5):
     raise AssertionError("timeout: " + what)
 
 
-def start_bot(db, chat_id):
-    env = dict(os.environ, IG_ACCESS_TOKEN=' "EAAtest"\n', IG_USER_ID=IGID, IG_APP_SECRET=SECRET,
+def start_bot(db, chat_id, token=' "EAAtest"\n', extra=None):
+    env = dict(os.environ, IG_ACCESS_TOKEN=token, IG_USER_ID=IGID, IG_APP_SECRET=SECRET,
                WEBHOOK_VERIFY_TOKEN=VERIFY, TG_BOT_TOKEN=TOKEN, TG_CHAT_ID=chat_id, PORT=str(BOT_PORT),
                DB_PATH=db, GRAPH_API="http://127.0.0.1:%d/graph" % MOCK_PORT,
-               TG_API="http://127.0.0.1:%d/tg" % MOCK_PORT)
+               TG_API="http://127.0.0.1:%d/tg" % MOCK_PORT, **(extra or {}))
     here = os.path.dirname(os.path.abspath(__file__))
     return subprocess.Popen([sys.executable, os.path.join(here, "bot.py")], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -93,6 +100,7 @@ def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000]):
 async def main():
     app = web.Application()
     app.router.add_post("/tg/bot%s/{method}" % TOKEN, m_tg)
+    app.router.add_get("/graph/refresh_access_token", m_refresh)
     app.router.add_route("*", "/graph/v23.0/{path:.*}", m_graph)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -190,6 +198,34 @@ async def main():
             tg_msg("/start", chat="777")
             await wait_for(lambda: sent and "777" in sent[-1]["text"], "chat id answer")
             ok.append("empty TG_CHAT_ID -> shows chat_id")
+    finally:
+        bot.terminate()
+        out += bot.communicate(timeout=10)[0].decode()
+
+    # third run: IGAA token (Instagram Login) -> me/messages, subscription, auto refresh
+    sent.clear(); graph_calls.clear()
+    bot = start_bot(os.path.join(tmp, "inbox3.db"), CHAT, token="IGAAold", extra={"TOKEN_REFRESH_SECONDS": "0"})
+    try:
+        async with ClientSession() as http:
+            await wait_up(http)
+            await wait_for(lambda: any(c[1] == "refresh_access_token" for c in graph_calls), "token refreshed")
+            assert [c for c in graph_calls if c[1] == "refresh_access_token"][0][2]["access_token"] == "IGAAold"
+            sub = [c for c in graph_calls if c[1] == "me/subscribed_apps"]
+            assert sub and sub[0][2]["subscribed_fields"] == "messages,comments"; ok.append("IGAA: account subscribed to webhooks")
+            await asyncio.sleep(1.5)
+            raw = json.dumps({"entry": [{"messaging": [{"sender": {"id": "9005"}, "recipient": {"id": IGID},
+                              "message": {"mid": "mid.ig", "text": "salom"}}]}]}).encode()
+            async with http.post("http://127.0.0.1:%d/webhook" % BOT_PORT, data=raw,
+                                 headers={"X-Hub-Signature-256": sign(raw)}) as r:
+                assert r.status == 200
+            await wait_for(lambda: sent and "salom" in sent[-1]["text"], "IGAA dm forwarded")
+            tg_msg("javob", reply_to=sent[-1]["message_id"])
+            await wait_for(lambda: any(c[1] == "me/messages" for c in graph_calls), "IGAA reply")
+            call = [c for c in graph_calls if c[1] == "me/messages"][-1]
+            assert call[2]["access_token"] == "IGAAnew", call[2]; ok.append("IGAA: refreshed token used, me/messages")
+            tg_msg("/check")
+            await wait_for(lambda: "IGAA" in sent[-1]["text"], "IGAA /check")
+            assert "IGAAnew" not in sent[-1]["text"] and "✅ messages" in sent[-1]["text"]; ok.append("IGAA: /check")
     finally:
         bot.terminate()
         out += bot.communicate(timeout=10)[0].decode()

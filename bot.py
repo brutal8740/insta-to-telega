@@ -32,8 +32,15 @@ def clean_token(value):
     return "".join(v.split()).strip("\"'`«»“”")
 
 
-IG_ACCESS_TOKEN = clean_token(os.environ.get("IG_ACCESS_TOKEN", ""))
+ENV_TOKEN = clean_token(os.environ.get("IG_ACCESS_TOKEN", ""))
+IG_ACCESS_TOKEN = ENV_TOKEN  # current token; an IGAA token is refreshed by the bot and kept in the database
+# IGAA... = "Instagram API with Instagram Login" (graph.instagram.com, 60 days, refreshable)
+# EAA...  = "Instagram API with Facebook Login" (graph.facebook.com)
+IS_IG_LOGIN = ENV_TOKEN.startswith("IG")
 IG_USER_ID = os.environ.get("IG_USER_ID", "").strip()
+OWN_IDS = set(x for x in [IG_USER_ID] if x)  # ids of our own account: its events are skipped
+# an IGAA token lives 60 days; refresh it every 5 days (the variable exists only for tests)
+REFRESH_EVERY = int(os.environ.get("TOKEN_REFRESH_SECONDS", str(5 * 24 * 3600)))
 IG_APP_SECRET = os.environ.get("IG_APP_SECRET", "").strip()
 WEBHOOK_VERIFY_TOKEN = os.environ.get("WEBHOOK_VERIFY_TOKEN", "").strip()
 TG_BOT_TOKEN = clean_token(os.environ.get("TG_BOT_TOKEN", ""))
@@ -42,7 +49,8 @@ PORT = int(os.environ.get("PORT", "8080"))
 DB_PATH = os.environ.get("DB_PATH", "inbox.db").strip()
 GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v23.0").strip()
 # Only for local tests: real addresses by default.
-GRAPH_API = os.environ.get("GRAPH_API", "https://graph.facebook.com").rstrip("/")
+GRAPH_API = os.environ.get(
+    "GRAPH_API", "https://graph.instagram.com" if IS_IG_LOGIN else "https://graph.facebook.com").rstrip("/")
 TG_API = os.environ.get("TG_API", "https://api.telegram.org").rstrip("/")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -67,8 +75,19 @@ def db_open():
     )
     con.execute("CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, created INTEGER)")
     con.execute("CREATE TABLE IF NOT EXISTS names (ig_id TEXT PRIMARY KEY, name TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
     con.commit()
     return con
+
+
+def kv_get(k, default=None):
+    row = DB.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+    return row[0] if row else default
+
+
+def kv_set(k, v):
+    DB.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, str(v)))
+    DB.commit()
 
 
 DB = None
@@ -195,7 +214,7 @@ async def on_messaging(ev):
     if message.get("is_echo"):
         return  # our own outgoing messages
     sender = (ev.get("sender") or {}).get("id", "")
-    if not sender or sender == IG_USER_ID:
+    if not sender or sender in OWN_IDS:
         return
     mid = message.get("mid") or "%s:%s" % (sender, ev.get("timestamp"))
     if seen_before("m:" + mid):
@@ -215,7 +234,7 @@ async def on_comment(value):
     if not cid:
         return
     author = value.get("from") or {}
-    if author.get("id") and author.get("id") == IG_USER_ID:
+    if author.get("id") and author.get("id") in OWN_IDS:
         return  # our own comments and replies
     if seen_before("c:" + cid):
         return
@@ -282,17 +301,22 @@ async def h_event(request):
 
 
 # ---------------------------------------------------------------- Telegram -> Instagram
+def sender_path():
+    """Who sends: 'me' for an Instagram Login token, the account id for a Facebook Login token."""
+    return "me" if IS_IG_LOGIN else IG_USER_ID
+
+
 async def send_reply(link, text):
     kind, ig_id, who = link
     if kind == "dm":
-        ok, data = await graph("POST", "%s/messages" % IG_USER_ID,
+        ok, data = await graph("POST", "%s/messages" % sender_path(),
                                body={"recipient": {"id": ig_id}, "message": {"text": text}})
         return ok, data, "в директ %s" % who
     if text.startswith("/dm"):
         private = text[3:].strip()
         if not private:
             return False, {"error": {"message": "после /dm нужен текст"}}, ""
-        ok, data = await graph("POST", "%s/messages" % IG_USER_ID,
+        ok, data = await graph("POST", "%s/messages" % sender_path(),
                                body={"recipient": {"comment_id": ig_id}, "message": {"text": private}})
         return ok, data, "личным сообщением %s" % who
     ok, data = await graph("POST", "%s/replies" % ig_id, params={"message": text})
@@ -306,15 +330,33 @@ async def token_report():
     if not t:
         return lines[0] + "\n❌ IG_ACCESS_TOKEN пустой."
     lines.append("• длина: %d символов" % len(t))
-    lines.append("• начинается на EAA: %s" % ("да" if t.startswith("EAA") else "НЕТ, начало: %s…" % t[:3]))
+    if t.startswith("IGAA") or t.startswith("IG"):
+        lines.append("• вид: IGAA (вход через Instagram), бот продлевает его сам")
+        last = int(kv_get("refreshed_at", "0") or 0)
+        if last:
+            lines.append("• обновлён: %s (UTC)" % time.strftime("%d.%m.%Y %H:%M", time.gmtime(last)))
+        exp = int(kv_get("expires_at", "0") or 0)
+        if exp:
+            lines.append("• действует до: %s (UTC)" % time.strftime("%d.%m.%Y", time.gmtime(exp)))
+    elif t.startswith("EAA"):
+        lines.append("• вид: EAA (вход через Facebook)")
+    else:
+        lines.append("• вид: НЕ токен (должен начинаться на IGAA или EAA), начало: %s…" % t[:3])
     bad = sorted(set(c for c in t if not (c.isalnum() and c.isascii()) and c not in "-_.|"))
     lines.append("• лишние символы: %s" % (" ".join(repr(c) for c in bad) if bad else "нет"))
     try:
-        ok, data = await graph("GET", IG_USER_ID or "me", {"fields": "id,username"})
+        if IS_IG_LOGIN:
+            ok, data = await graph("GET", "me", {"fields": "user_id,username"})
+        else:
+            ok, data = await graph("GET", IG_USER_ID or "me", {"fields": "id,username"})
     except Exception as e:
         ok, data = False, {"error": {"message": str(e)}}
     if ok:
         lines.append("✅ Instagram принял токен: @%s" % data.get("username", "?"))
+        if IS_IG_LOGIN and IG_USER_ID and data.get("user_id") and str(data["user_id"]) != IG_USER_ID:
+            lines.append("⚠️ ID аккаунта %s не совпадает с IG_USER_ID — бот всё равно работает" % data["user_id"])
+        if IS_IG_LOGIN:
+            lines.append("• подписка на вебхуки: %s" % (kv_get("subscribed", "") or "ещё не проверена"))
     else:
         lines.append("❌ Instagram не принял токен: %s" % graph_error(data))
     return "\n".join(lines)
@@ -385,6 +427,74 @@ async def tg_polling(app):
             await asyncio.sleep(5)
 
 
+# ---------------------------------------------------------------- IGAA token: keep, refresh, subscribe
+def load_token():
+    """Use the refreshed token from the database unless the owner put a new one into Railway."""
+    global IG_ACCESS_TOKEN
+    env_hash = hashlib.sha256(ENV_TOKEN.encode()).hexdigest()
+    if kv_get("env_hash") == env_hash and kv_get("token"):
+        IG_ACCESS_TOKEN = kv_get("token")
+    else:
+        kv_set("env_hash", env_hash)
+        kv_set("token", ENV_TOKEN)
+        kv_set("refreshed_at", int(time.time()))
+        DB.execute("DELETE FROM kv WHERE k IN ('expires_at','warned_at')")
+        DB.commit()
+        IG_ACCESS_TOKEN = ENV_TOKEN
+
+
+async def refresh_token():
+    """Exchange the IGAA token for a fresh one (another 60 days)."""
+    global IG_ACCESS_TOKEN
+    url = "%s/refresh_access_token" % GRAPH_API
+    async with HTTP.get(url, params={"grant_type": "ig_refresh_token",
+                                     "access_token": IG_ACCESS_TOKEN}) as r:
+        data = await r.json(content_type=None)
+    if r.status < 300 and data.get("access_token"):
+        IG_ACCESS_TOKEN = data["access_token"]
+        now = int(time.time())
+        kv_set("token", IG_ACCESS_TOKEN)
+        kv_set("refreshed_at", now)
+        if data.get("expires_in"):
+            kv_set("expires_at", now + int(data["expires_in"]))
+        log.info("instagram token refreshed")
+        return True, data
+    log.warning("instagram token refresh failed: %s", graph_error(data))
+    return False, data
+
+
+async def ig_setup():
+    """Learn our own account ids and subscribe the account to webhooks (idempotent)."""
+    try:
+        ok, data = await graph("GET", "me", {"fields": "user_id,username"})
+        if ok:
+            OWN_IDS.update(str(data[k]) for k in ("user_id", "id") if data.get(k))
+        ok, data = await graph("POST", "me/subscribed_apps",
+                               params={"subscribed_fields": "messages,comments"})
+        kv_set("subscribed", "✅ messages, comments" if ok else "❌ " + graph_error(data))
+    except Exception as e:
+        log.warning("instagram setup failed: %s", e)
+
+
+async def token_keeper(app):
+    await ig_setup()
+    while True:
+        try:
+            last = int(kv_get("refreshed_at", "0") or 0)
+            if time.time() - last > REFRESH_EVERY:
+                ok, data = await refresh_token()
+                if not ok and TG_CHAT_ID and time.time() - int(kv_get("warned_at", "0") or 0) > 86400:
+                    kv_set("warned_at", int(time.time()))
+                    await tg_send(TG_CHAT_ID, "⚠️ Не удалось продлить токен Instagram: %s\n"
+                                  "Если ответы перестанут уходить, вставьте новый токен в Railway."
+                                  % graph_error(data))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("token keeper error: %s", e)
+        await asyncio.sleep(6 * 3600)
+
+
 # ---------------------------------------------------------------- start
 async def on_startup(app):
     global DB, HTTP
@@ -394,14 +504,18 @@ async def on_startup(app):
                if not os.environ.get(n, "").strip()]
     if missing:
         log.warning("missing variables: %s", ", ".join(missing))
+    if IS_IG_LOGIN:
+        load_token()
+        app["keeper"] = asyncio.ensure_future(token_keeper(app))
     if TG_BOT_TOKEN:
         app["poller"] = asyncio.ensure_future(tg_polling(app))
 
 
 async def on_cleanup(app):
-    task = app.get("poller")
-    if task:
-        task.cancel()
+    for name in ("poller", "keeper"):
+        task = app.get(name)
+        if task:
+            task.cancel()
     if HTTP:
         await HTTP.close()
     if DB:
