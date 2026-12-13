@@ -17,6 +17,7 @@ MOCK_PORT, BOT_PORT = 9100, 9101
 TOKEN, SECRET, VERIFY, IGID, CHAT = "TEST:tg", "testsecret", "verifyword", "17841460213110167", "555"
 
 sent, graph_calls, updates = [], [], []
+FORUMS, topics, dead_topics = {"-100888"}, [], set()
 next_id = [100]
 fail_graph = [False]
 
@@ -32,7 +33,16 @@ async def m_tg(request):
                 return web.json_response({"ok": True, "result": batch})
             await asyncio.sleep(0.05)
         return web.json_response({"ok": True, "result": []})
+    if method == "getChat":
+        return web.json_response({"ok": True, "result": {"id": body["chat_id"],
+                                                         "is_forum": str(body["chat_id"]) in FORUMS}})
+    if method == "createForumTopic":
+        next_id[0] += 1
+        topics.append((body["name"], next_id[0]))
+        return web.json_response({"ok": True, "result": {"message_thread_id": next_id[0], "name": body["name"]}})
     if method == "sendMessage":
+        if body.get("message_thread_id") in dead_topics:
+            return web.json_response({"ok": False, "error_code": 400, "description": "message thread not found"})
         next_id[0] += 1
         sent.append(dict(body, message_id=next_id[0]))
         return web.json_response({"ok": True, "result": {"message_id": next_id[0]}})
@@ -115,9 +125,14 @@ async def wait_up(http):
     raise AssertionError("bot did not start")
 
 
-def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000], kind="private"):
+def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000], kind="private", thread=None):
     mid[0] += 1
     m = {"message_id": mid[0], "chat": {"id": int(chat), "type": kind}, "text": text}
+    if thread:
+        m["is_topic_message"] = True
+        m["message_thread_id"] = thread
+        if not reply_to:
+            m["reply_to_message"] = {"message_id": thread, "forum_topic_created": {"name": "x"}}
     if reply_to:
         m["reply_to_message"] = {"message_id": reply_to}
     updates.append({"update_id": mid[0], "message": m})
@@ -388,6 +403,60 @@ async def main():
             tg_msg("ha", reply_to=999999, chat=G, kind="supergroup")
             await asyncio.sleep(0.8)
             assert len(sent) == n; ok.append("group: /learn@bot works, ordinary talk ignored")
+    finally:
+        bot.terminate()
+        out += bot.communicate(timeout=10)[0].decode()
+
+    # sixth run: the group has Topics -> a topic per customer and per post
+    sent.clear(); graph_calls.clear()
+    F = "-100888"
+    bot = start_bot(os.path.join(tmp, "inbox6.db"), F, extra={
+        "ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d/claude" % MOCK_PORT,
+        "AUTO_DELAY": "0.3", "COMMENT_DELAY_MIN": "0", "COMMENT_DELAY_MAX": "0.1"})
+    try:
+        async with ClientSession() as http:
+            async def post6(payload):
+                raw = json.dumps(payload).encode()
+                async with http.post("http://127.0.0.1:%d/webhook" % BOT_PORT, data=raw,
+                                     headers={"X-Hub-Signature-256": sign(raw)}) as r:
+                    assert r.status == 200
+            await wait_up(http)
+            await asyncio.sleep(1.5)
+            dm = lambda mid, t: {"entry": [{"messaging": [{"sender": {"id": "7101"}, "recipient": {"id": IGID},
+                                                            "message": {"mid": mid, "text": t}}]}]}
+            await post6(dm("t1", "Salom, narxi qancha?"))
+            await wait_for(lambda: any("🤖 Бот" in m["text"] for m in sent), "auto reply in topic")
+            assert [t[0] for t in topics] == ["💬 @client1"], topics
+            th = topics[0][1]
+            dm_msgs = [m for m in sent if m.get("message_thread_id") == th]
+            assert len(dm_msgs) >= 2 and all("message_thread_id" in m for m in sent if "🤖" in m["text"])
+            await post6(dm("t2", "rangi?"))
+            await asyncio.sleep(0.8)
+            assert len(topics) == 1; ok.append("topics: one topic per customer, bot answers inside")
+
+            n = len([c for c in graph_calls if c[1] == IGID + "/messages"])
+            tg_msg("Ha, qora rangi bor", chat=F, kind="supergroup", thread=th)
+            await wait_for(lambda: len([c for c in graph_calls if c[1] == IGID + "/messages"]) == n + 1, "plain text")
+            assert [c for c in graph_calls if c[1] == IGID + "/messages"][-1][3]["message"]["text"] == "Ha, qora rangi bor"
+            await wait_for(lambda: "✅" in sent[-1]["text"] and sent[-1].get("message_thread_id") == th, "confirm in topic")
+            ok.append("topics: plain text in the customer's topic goes to the customer")
+
+            n = len(sent)
+            cmt = lambda i, t: {"entry": [{"changes": [{"field": "comments", "value": {
+                "id": "f%d" % i, "text": t, "from": {"id": "88%d" % i, "username": "f%d" % i}, "media": {"id": "m5"}}}]}]}
+            await post6(cmt(1, "😍😍🔥"))
+            await asyncio.sleep(0.6)
+            assert len(sent) == n; ok.append("topics: emoji comments not sent to the group")
+            await post6(cmt(2, "kredit bormi?"))
+            await wait_for(lambda: any(t[0].startswith("🗨") for t in topics), "post topic")
+            await wait_for(lambda: any("Нужен человек" in m["text"] and "t.me/c/888/" in m["text"]
+                                       and "message_thread_id" not in m for m in sent), "alert in General")
+            ok.append("topics: post topic, 'need a human' alert with a link in General")
+
+            dead_topics.add(th)
+            await post6(dm("t3", "yana savol"))
+            await wait_for(lambda: len([t for t in topics if t[0] == "💬 @client1"]) == 2, "topic recreated")
+            ok.append("topics: deleted topic is created again")
     finally:
         bot.terminate()
         out += bot.communicate(timeout=10)[0].decode()

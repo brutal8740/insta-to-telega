@@ -11,6 +11,7 @@
 """
 
 import asyncio
+import contextvars
 import hashlib
 import hmac
 import json
@@ -95,6 +96,8 @@ def db_open():
     con.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 " ig_id TEXT, role TEXT, text TEXT, ts INTEGER)")
     con.execute("CREATE TABLE IF NOT EXISTS botans (tg_msg_id INTEGER PRIMARY KEY, question TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS topics (key TEXT PRIMARY KEY, thread_id INTEGER,"
+                " kind TEXT, ig_id TEXT, who TEXT)")
     con.commit()
     return con
 
@@ -233,17 +236,31 @@ HTTP = None
 
 async def tg(method, **params):
     url = "%s/bot%s/%s" % (TG_API, TG_BOT_TOKEN, method)
-    async with HTTP.post(url, json=params) as r:
-        data = await r.json(content_type=None)
+    for attempt in range(2):
+        async with HTTP.post(url, json=params) as r:
+            data = await r.json(content_type=None)
+        wait = (data.get("parameters") or {}).get("retry_after")
+        if data.get("error_code") == 429 and wait and wait <= 60 and attempt == 0:
+            await asyncio.sleep(wait)  # Telegram: too many messages in the group, wait and retry
+            continue
+        break
     if not data.get("ok"):
         log.warning("telegram %s failed: %s", method, data.get("description"))
     return data
 
 
-async def tg_send(chat_id, text, reply_to=None):
+# The topic of the message being handled: answers to the owner go to the same topic.
+THREAD = contextvars.ContextVar("thread", default=None)
+
+
+async def tg_send(chat_id, text, reply_to=None, thread=None):
     if len(text) > TG_LIMIT:
         text = text[:TG_LIMIT] + "…"
     params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if thread is None and reply_to:
+        thread = THREAD.get()
+    if thread:
+        params["message_thread_id"] = thread
     if reply_to:
         params["reply_to_message_id"] = reply_to
         params["allow_sending_without_reply"] = True
@@ -297,14 +314,99 @@ async def ig_name(ig_id):
     return "id " + ig_id
 
 
+# ---------------------------------------------------------------- topics in the group
+_forum = {"value": None, "checked": 0}
+
+
+async def is_forum():
+    """True if the group has Topics turned on (checked every 5 minutes)."""
+    if not TG_CHAT_ID:
+        return False
+    if time.time() - _forum["checked"] > 300:
+        data = await tg("getChat", chat_id=TG_CHAT_ID)
+        _forum["value"] = bool(data.get("ok") and data["result"].get("is_forum"))
+        _forum["checked"] = time.time()
+    return _forum["value"]
+
+
+def topic_by_thread(thread_id):
+    return DB.execute("SELECT key, kind, ig_id, who FROM topics WHERE thread_id=?", (thread_id,)).fetchone()
+
+
+def topic_link(thread_id):
+    cid = str(TG_CHAT_ID)
+    return "https://t.me/c/%s/%s" % (cid[4:] if cid.startswith("-100") else cid.lstrip("-"), thread_id)
+
+
+async def topic_for(key, name, kind, ig_id, who, intro=None):
+    """The topic for a customer or a post: found in the database or created now. None without Topics."""
+    if not await is_forum():
+        return None
+    row = DB.execute("SELECT thread_id FROM topics WHERE key=?", (key,)).fetchone()
+    if row:
+        return row[0]
+    data = await tg("createForumTopic", chat_id=TG_CHAT_ID, name=name[:120])
+    if not data.get("ok"):
+        return None  # the bot is not an admin with "Manage topics": write to the main chat
+    thread = data["result"]["message_thread_id"]
+    DB.execute("INSERT OR REPLACE INTO topics VALUES (?,?,?,?,?)", (key, thread, kind, ig_id, who))
+    DB.commit()
+    if intro:
+        await tg_send(TG_CHAT_ID, intro, thread=thread)
+    return thread
+
+
+async def post(text, key=None, name=None, kind=None, ig_id=None, who=None, intro=None):
+    """Send to the topic of key (or to the main chat). Returns (message_id, thread_id)."""
+    thread = await topic_for(key, name, kind, ig_id, who, intro) if key else None
+    msg_id = await tg_send(TG_CHAT_ID, text, thread=thread)
+    if not msg_id and thread:  # the topic was deleted or closed: make a new one
+        DB.execute("DELETE FROM topics WHERE key=?", (key,))
+        DB.commit()
+        thread = await topic_for(key, name, kind, ig_id, who, intro)
+        msg_id = await tg_send(TG_CHAT_ID, text, thread=thread)
+    return msg_id, thread
+
+
+def dm_topic(sender, who):
+    return {"key": "dm:" + sender, "name": "💬 " + who, "kind": "dm", "ig_id": sender, "who": who}
+
+
+async def post_topic(media):
+    """Topic of a post: named after the start of its caption."""
+    key = "post:" + (media or "none")
+    if not media:
+        return {"key": key, "name": "🗨 Комментарии", "kind": "post", "ig_id": "", "who": ""}
+    caption, link = "", ""
+    try:
+        ok, data = await graph("GET", media, {"fields": "caption,permalink"})
+        if ok:
+            caption, link = (data.get("caption") or "").strip(), data.get("permalink") or ""
+    except Exception as e:
+        log.warning("post lookup failed: %s", e)
+    short = " ".join(caption.split())[:40] or "пост " + media
+    intro = "🗨 Комментарии под постом%s\n%s\n\nРеплай на комментарий — публичный ответ, «/dm текст» — в директ." % (
+        (": " + link) if link else "", caption[:300])
+    return {"key": key, "name": "🗨 " + short, "kind": "post", "ig_id": media, "who": "", "intro": intro}
+
+
+async def alert(text):
+    """Important things go to the main chat (General), where everybody sees them."""
+    if TG_CHAT_ID:
+        await tg_send(TG_CHAT_ID, text)
+
+
 # ---------------------------------------------------------------- Instagram -> Telegram
-async def forward(text, kind, ig_id, who):
+async def forward(text, kind, ig_id, who, topic=None):
     if not TG_CHAT_ID:
         log.info("TG_CHAT_ID is empty, event not forwarded: %s", text[:200])
-        return
-    msg_id = await tg_send(TG_CHAT_ID, text)
+        return None
+    t = topic or {}
+    msg_id, thread = await post(text, t.get("key"), t.get("name"), t.get("kind"), t.get("ig_id"), t.get("who"),
+                                t.get("intro"))
     if msg_id:
         link_save(msg_id, kind, ig_id, who)
+    return thread
 
 
 def attachments_text(message):
@@ -333,9 +435,14 @@ async def on_messaging(ev):
     extra = attachments_text(message)
     if message.get("is_deleted"):
         body = "(сообщение удалено)"
-    text = "💬 Директ от %s\n\n%s" % (who, "\n".join(p for p in (body, extra) if p) or "(без текста)")
-    text += "\n\n↩️ Ответьте реплаем — ответ уйдёт в директ."
-    await forward(text, "dm", sender, who)
+    content = "\n".join(p for p in (body, extra) if p) or "(без текста)"
+    if await is_forum():
+        text = "💬 %s" % content
+        if not DB.execute("SELECT 1 FROM topics WHERE key=?", ("dm:" + sender,)).fetchone():
+            text += "\n\n✍️ Пишите в эту тему — сообщение уйдёт %s в директ." % who
+    else:
+        text = "💬 Директ от %s\n\n%s\n\n↩️ Ответьте реплаем — ответ уйдёт в директ." % (who, content)
+    await forward(text, "dm", sender, who, dm_topic(sender, who))
     customer_text = "\n".join(p for p in (body, "[вложение: %s]" % extra if extra else "") if p)
     history_add(sender, "user", customer_text or "(без текста)")
     if auto_on() and not paused(sender) and not (trivial(body) and not extra):
@@ -355,9 +462,15 @@ async def on_comment(value):
     who = "@" + author["username"] if author.get("username") else "id " + str(author.get("id", "?"))
     media = (value.get("media") or {}).get("id", "")
     where = "ответ на комментарий" if value.get("parent_id") else "комментарий"
-    text = "🗨 Новый %s от %s\n\n%s" % (where, who, value.get("text") or "(без текста)")
-    if media:
-        text += "\n\nПост: %s" % media
+    forum = await is_forum()
+    if forum and trivial(value.get("text")):
+        return  # only emojis or tags: not worth a message in the group
+    if forum:
+        text = "🗨 %s: %s" % (who, value.get("text") or "(без текста)")
+    else:
+        text = "🗨 Новый %s от %s\n\n%s" % (where, who, value.get("text") or "(без текста)")
+        if media:
+            text += "\n\nПост: %s" % media
     go = False
     if auto_on():
         if trivial(value.get("text")):
@@ -368,27 +481,40 @@ async def on_comment(value):
                 text += "\n\n⏸ Бот не отвечает: %s (защита от спама). Ответьте сами, если нужно." % why
             else:
                 go = True
-    text += "\n\n↩️ Реплай — публичный ответ.\n↩️ Реплай «/dm текст» — личное сообщение автору."
-    await forward(text, "comment", cid, who)
+    if not forum:
+        text += "\n\n↩️ Реплай — публичный ответ.\n↩️ Реплай «/dm текст» — личное сообщение автору."
+    topic = await post_topic(media) if forum else None
+    await forward(text, "comment", cid, who, topic)
     if go:
-        asyncio.ensure_future(auto_reply_comment(cid, who, value.get("text")))
+        asyncio.ensure_future(auto_reply_comment(cid, who, value.get("text"), topic))
 
 
 LATEST = {}  # customer id -> id of the newest message (several quick messages get one answer)
 
 
-async def report_auto(reply, need, err, kind, ig_id, who, question, where):
+async def report_auto(reply, need, err, kind, ig_id, who, question, where, topic=None):
     """Show the owner in Telegram what the bot did."""
     if not TG_CHAT_ID:
         return
+    t = topic or {}
     if err and not reply:
-        await tg_send(TG_CHAT_ID, "⚠️ Автоответ %s не сработал (%s). Ответьте сами реплаем на сообщение клиента."
-                      % (who, err))
+        _, thread = await post("⚠️ Автоответ %s не сработал (%s). Ответьте сами." % (who, err),
+                               t.get("key"), t.get("name"), t.get("kind"), t.get("ig_id"), t.get("who"), t.get("intro"))
+        if thread:
+            await alert("⚠️ Автоответ %s не сработал — ответьте сами: %s" % (who, topic_link(thread)))
         return
     head = "🙋 Нужен человек! " if need else ""
-    text = "%s🤖 Бот ответил %s %s:\n\n%s\n\n↩️ Реплай на это сообщение — исправить: ваш текст уйдёт клиенту, " \
-           "а бот запомнит его как правильный ответ." % (head, where, who, reply)
-    msg_id = await tg_send(TG_CHAT_ID, text)
+    if t.get("key") and await is_forum():
+        text = "%s🤖 Бот %s: %s\n\n↩️ Реплай — исправить (бот запомнит)." % (head, who if kind == "comment" else "",
+                                                                         reply)
+        text = text.replace("Бот : ", "Бот: ")
+    else:
+        text = "%s🤖 Бот ответил %s %s:\n\n%s\n\n↩️ Реплай на это сообщение — исправить: ваш текст уйдёт клиенту, " \
+               "а бот запомнит его как правильный ответ." % (head, where, who, reply)
+    msg_id, thread = await post(text, t.get("key"), t.get("name"), t.get("kind"), t.get("ig_id"), t.get("who"),
+                                t.get("intro"))
+    if need and thread:
+        await alert("🙋 Нужен человек: %s — %s" % (who, topic_link(thread)))
     if msg_id:
         link_save(msg_id, kind, ig_id, who)
         DB.execute("INSERT OR REPLACE INTO botans VALUES (?,?)", (msg_id, question))
@@ -416,10 +542,10 @@ async def auto_reply_dm(sender, who, mid):
             history_add(sender, "assistant", reply)
     elif reply:
         return
-    await report_auto(reply, need, err, "dm", sender, who, question, "в директ")
+    await report_auto(reply, need, err, "dm", sender, who, question, "в директ", dm_topic(sender, who))
 
 
-async def auto_reply_comment(cid, who, text):
+async def auto_reply_comment(cid, who, text, topic=None):
     await asyncio.sleep(random.uniform(*COMMENT_DELAY))  # a live seller does not answer in one second
     if not auto_on():
         return
@@ -435,7 +561,7 @@ async def auto_reply_comment(cid, who, text):
             reply, err = None, "Instagram: " + graph_error(data)
         else:
             remember_public(reply)
-    await report_auto(reply, need, err, "comment", cid, who, text, "под комментарием")
+    await report_auto(reply, need, err, "comment", cid, who, text, "под комментарием", topic)
 
 
 async def handle_event(payload):
@@ -615,10 +741,38 @@ async def teach_command(chat_id, text, mid):
         await tg_send(chat_id, "Автоответы %s.\n/auto on — включить, /auto off — выключить." % state, mid)
 
 
+async def send_owner_reply(chat_id, msg, text, link, reply):
+    """The owner's text from Telegram goes to the customer in Instagram."""
+    if not text:
+        await tg_send(chat_id, "Пока можно отправлять только текст.", msg.get("message_id"))
+        return
+    try:
+        ok, data, where = await send_reply(link, text)
+    except Exception as e:
+        ok, data, where = False, {"error": {"message": str(e)}}, ""
+    if ok:
+        kind, ig_id = link[0], link[1]
+        if kind == "dm":
+            history_add(ig_id, "assistant", text)
+            pause(ig_id)
+        row = DB.execute("SELECT question FROM botans WHERE tg_msg_id=?", (reply.get("message_id"),)).fetchone()
+        if row and row[0] and not text.startswith("/dm"):
+            n = example_add(row[0], text)
+            where += "\n📚 Запомнил как правильный ответ (пример %d)." % n
+        sent = await tg_send(chat_id, "✅ Отправлено %s" % where, msg.get("message_id"))
+        if sent:
+            link_save(sent, *link)  # a reply to the confirmation also works
+    else:
+        await tg_send(chat_id, "❌ Не отправлено.\nОшибка Instagram: %s" % graph_error(data),
+                      msg.get("message_id"))
+
+
 async def on_tg_message(msg):
     chat = msg.get("chat") or {}
     chat_id = str(chat.get("id", ""))
     in_group = chat.get("type") in ("group", "supergroup")
+    thread = msg.get("message_thread_id") if msg.get("is_topic_message") else None
+    THREAD.set(thread)  # bot answers go to the same topic
     text = (msg.get("text") or "").strip()
     if text.startswith("/"):  # in groups commands look like /learn@inplusinboxbot
         first, _, rest = text.partition(" ")
@@ -649,6 +803,19 @@ async def on_tg_message(msg):
         await teach_command(chat_id, text, msg.get("message_id"))
         return
     reply = msg.get("reply_to_message")
+    if reply and thread and (reply.get("forum_topic_created") or reply.get("message_id") == thread):
+        reply = None  # in a topic every message "replies" to the topic start: that is not a real reply
+    topic = topic_by_thread(thread) if thread else None
+    if topic and not reply and text and not text.startswith("/"):
+        if topic[1] != "dm":
+            await tg_send(chat_id, "Под постом много комментариев: нажмите «Ответить» на нужный комментарий.",
+                          msg.get("message_id"))
+            return
+        # plain text in a customer's topic: it goes to that customer
+        reply = {"message_id": None}
+        link = ("dm", topic[2], topic[3])
+        await send_owner_reply(chat_id, msg, text, link, reply)
+        return
     if in_group and not text.startswith("/") and (not reply or not link_get(reply.get("message_id"))):
         return  # ordinary talk in the group: not for the bot
     if not reply:
@@ -665,28 +832,7 @@ async def on_tg_message(msg):
         await tg_send(chat_id, "Не знаю, кому ответить: реплайте на сообщение бота с директом или комментарием.",
                       msg.get("message_id"))
         return
-    if not text:
-        await tg_send(chat_id, "Пока можно отправлять только текст.", msg.get("message_id"))
-        return
-    try:
-        ok, data, where = await send_reply(link, text)
-    except Exception as e:
-        ok, data, where = False, {"error": {"message": str(e)}}, ""
-    if ok:
-        kind, ig_id = link[0], link[1]
-        if kind == "dm":
-            history_add(ig_id, "assistant", text)
-            pause(ig_id)
-        row = DB.execute("SELECT question FROM botans WHERE tg_msg_id=?", (reply.get("message_id"),)).fetchone()
-        if row and row[0] and not text.startswith("/dm"):
-            n = example_add(row[0], text)
-            where += "\n📚 Запомнил как правильный ответ (пример %d)." % n
-        sent = await tg_send(chat_id, "✅ Отправлено %s" % where, msg.get("message_id"))
-        if sent:
-            link_save(sent, *link)  # a reply to the confirmation also works
-    else:
-        await tg_send(chat_id, "❌ Не отправлено.\nОшибка Instagram: %s" % graph_error(data),
-                      msg.get("message_id"))
+    await send_owner_reply(chat_id, msg, text, link, reply)
 
 
 async def tg_polling(app):
