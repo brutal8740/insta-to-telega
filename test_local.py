@@ -223,7 +223,7 @@ async def main():
 
             fail_graph[0] = True
             tg_msg("late answer", reply_to=dm_tg)
-            await wait_for(lambda: "❌" in sent[-1]["text"], "error shown")
+            await wait_for(lambda: "Не отправлено" in sent[-1]["text"], "error shown")
             assert "2534022" in sent[-1]["text"]; ok.append("instagram error shown")
             fail_graph[0] = False
     finally:
