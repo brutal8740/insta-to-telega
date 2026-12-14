@@ -184,15 +184,16 @@ async def main():
                                               "message": {"mid": "mid.2", "text": "x", "is_echo": True}}]}]}
             assert await post(echo) == 200
             await asyncio.sleep(0.5)
-            assert len(sent) == 1; ok.append("duplicate and echo ignored")
+            assert len(sent) == 2 and "ОПЕРАТОР ОТВЕТИЛ" in sent[1]["text"]
+            ok.append("duplicate ignored, app answer shown")
 
             cm = {"object": "instagram", "entry": [{"id": IGID, "changes": [{"field": "comments", "value": {
                 "id": "c77", "text": "Narxi qancha?", "from": {"id": "9002", "username": "buyer2"},
                 "media": {"id": "m1"}}}]}]}
             assert await post(cm) == 200
-            await wait_for(lambda: len(sent) == 2, "comment forwarded")
-            assert "@buyer2" in sent[1]["text"]
-            cm_tg = sent[1]["message_id"]; ok.append("comment -> telegram")
+            await wait_for(lambda: len(sent) == 3, "comment forwarded")
+            assert "@buyer2" in sent[2]["text"]
+            cm_tg = sent[2]["message_id"]; ok.append("comment -> telegram")
 
             tg_msg("Ha, bor", reply_to=dm_tg)
             await wait_for(lambda: any(c[1].endswith("/messages") for c in graph_calls), "dm reply")
@@ -486,6 +487,57 @@ async def main():
             await post6(dm("t3", "yana savol"))
             await wait_for(lambda: len([t for t in topics if t[0] == "💬 @client1"]) == 2, "topic recreated")
             ok.append("topics: deleted topic is created again")
+    finally:
+        bot.terminate()
+        out += bot.communicate(timeout=10)[0].decode()
+
+    # seventh run: answers in the Instagram app, reminders for waiting customers
+    sent.clear(); graph_calls.clear()
+    bot = start_bot(os.path.join(tmp, "inbox7.db"), F, extra={
+        "ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d/claude" % MOCK_PORT,
+        "AUTO_DELAY": "0.3", "TG_ALERT_CHAT_ID": "-100777", "REMIND_AFTER": "2", "REMIND_CHECK": "0.2"})
+    try:
+        async with ClientSession() as http:
+            async def post7(ev):
+                raw = json.dumps({"entry": [{"messaging": [ev]}]}).encode()
+                async with http.post("http://127.0.0.1:%d/webhook" % BOT_PORT, data=raw,
+                                     headers={"X-Hub-Signature-256": sign(raw)}) as r:
+                    assert r.status == 200
+            inc = lambda who, mid, t: {"sender": {"id": who}, "recipient": {"id": IGID}, "message": {"mid": mid, "text": t}}
+            echo = lambda who, mid, t: {"sender": {"id": IGID}, "recipient": {"id": who},
+                                        "message": {"mid": mid, "text": t, "is_echo": True}}
+            alerts = lambda word: [m for m in sent if m["chat_id"] == "-100777" and word in m["text"]]
+            dms = lambda: [c for c in graph_calls if c[1] == IGID + "/messages"]
+            await wait_up(http)
+            await asyncio.sleep(1.5)
+
+            await post7(inc("7201", "w1", "iPhone bormi?"))
+            await wait_for(lambda: len(dms()) == 1, "bot answers")
+            await post7(echo("7201", "e1", dms()[0][3]["message"]["text"]))  # echo of the bot's own answer
+            await asyncio.sleep(0.5)
+            assert not any("В INSTAGRAM" in m["text"] for m in sent)
+            ok.append("echo: the bot's own message is not taken for an operator")
+
+            await post7(echo("7201", "e2", "Ha bor, keling"))
+            await wait_for(lambda: any("В INSTAGRAM" in m["text"] for m in sent), "operator shown in topic")
+            await post7(inc("7201", "w2", "qachon kelay?"))
+            await asyncio.sleep(1)
+            assert len(dms()) == 1; ok.append("echo: operator answered in Instagram -> bot keeps quiet")
+
+            await wait_for(lambda: alerts("ЖДЁТ"), "reminder")
+            await asyncio.sleep(1)
+            assert len(alerts("ЖДЁТ")) == 1 and "qachon kelay" in alerts("ЖДЁТ")[0]["text"]
+            ok.append("reminder: once, to the operators' group, with the question")
+
+            await post7(inc("7201", "w3", "narxi?"))
+            await asyncio.sleep(0.5)
+            await post7(echo("7201", "e3", "5 mln"))
+            await asyncio.sleep(2.8)
+            assert len(alerts("ЖДЁТ")) == 1; ok.append("reminder: cancelled by the operator's answer")
+
+            await post7(inc("7201", "w4", "rahmat"))
+            await asyncio.sleep(2.8)
+            assert len(alerts("ЖДЁТ")) == 1; ok.append("reminder: 'rahmat' does not ring")
     finally:
         bot.terminate()
         out += bot.communicate(timeout=10)[0].decode()

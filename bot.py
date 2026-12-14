@@ -64,6 +64,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("bot")
 
 TOPIC_TTL_DAYS = float(os.environ.get("TOPIC_TTL_DAYS", "7"))  # quiet topics are deleted after this
+REMIND_AFTER = float(os.environ.get("REMIND_AFTER", "600"))  # seconds a customer waits before a reminder
+REMIND_CHECK = float(os.environ.get("REMIND_CHECK", "30"))
 TG_LIMIT = 4000  # Telegram allows 4096 characters per message
 # Auto-replies: wait a little so that several quick messages get one answer (seconds).
 AUTO_DELAY = float(os.environ.get("AUTO_DELAY", "8"))
@@ -99,6 +101,8 @@ def db_open():
     con.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 " ig_id TEXT, role TEXT, text TEXT, ts INTEGER)")
     con.execute("CREATE TABLE IF NOT EXISTS botans (tg_msg_id INTEGER PRIMARY KEY, question TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS waiting (key TEXT PRIMARY KEY, kind TEXT, ig_id TEXT, who TEXT,"
+                " question TEXT, ts INTEGER, reminded INTEGER DEFAULT 0)")
     con.execute("CREATE TABLE IF NOT EXISTS topics (key TEXT PRIMARY KEY, thread_id INTEGER,"
                 " kind TEXT, ig_id TEXT, who TEXT, last_ts INTEGER)")
     try:
@@ -491,6 +495,94 @@ async def topic_cleaner(app):
             log.exception("topic cleaner failed")
 
 
+# ---------------------------------------------------------------- who answered, who is waiting
+SENT = []  # (time, text) of what was sent from the bot or Telegram, to tell it apart from the Instagram app
+CLOSING = {"ok", "ок", "okey", "xop", "hop", "хоп", "rahmat", "raxmat", "рахмат", "спасибо", "хорошо", "tushunarli",
+           "понял", "поняла", "ясно", "mayli", "boldi"}
+
+
+def note_sent(text):
+    now = time.time()
+    SENT[:] = [x for x in SENT if now - x[0] < 900][-300:]
+    SENT.append((now, (text or "").strip()))
+
+
+def was_ours(text):
+    t = (text or "").strip()
+    return bool(t) and any(x[1] == t for x in SENT)
+
+
+def closing(text):
+    """'ok', 'rahmat'... — the customer is not waiting for anything."""
+    words = re.findall(r"\w+", (text or "").lower().replace("'", "").replace("\u2019", "").replace("\u2018", ""))
+    return bool(words) and len(words) <= 3 and all(w in CLOSING or w == "katta" for w in words)
+
+
+def waiting_add(kind, ig_id, who, question):
+    """Start the 10-minute clock (it keeps running if the customer is already waiting)."""
+    key = "%s:%s" % (kind, ig_id)
+    row = DB.execute("SELECT reminded FROM waiting WHERE key=?", (key,)).fetchone()
+    if row and not row[0]:
+        DB.execute("UPDATE waiting SET question=? WHERE key=?", (question, key))
+    else:
+        DB.execute("INSERT OR REPLACE INTO waiting VALUES (?,?,?,?,?,?,0)",
+                   (key, kind, ig_id, who, question, int(time.time())))
+    DB.commit()
+
+
+def waiting_clear(kind, ig_id):
+    DB.execute("DELETE FROM waiting WHERE key=?", ("%s:%s" % ("comment" if kind == "pm" else kind, ig_id),))
+    DB.commit()
+
+
+async def remind_waiting():
+    now = time.time()
+    DB.execute("DELETE FROM waiting WHERE ts < ?", (int(now - 86400),))
+    DB.commit()
+    for key, kind, ig_id, who, question in DB.execute(
+            "SELECT key, kind, ig_id, who, question FROM waiting WHERE reminded=0 AND ts <= ?",
+            (now - REMIND_AFTER,)).fetchall():
+        DB.execute("UPDATE waiting SET reminded=1 WHERE key=?", (key,))
+        DB.commit()
+        await alert("<b>⏰ КЛИЕНТ ЖДЁТ %d МИНУТ · %s</b>\n<i>%s</i>\n%s"
+                    % (max(1, round(REMIND_AFTER / 60)), h(who), "директ" if kind == "dm" else "коммент",
+                       quote(question)), None, (kind, ig_id, who))
+
+
+async def reminder(app):
+    while True:
+        await asyncio.sleep(REMIND_CHECK)
+        try:
+            await remind_waiting()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("reminder failed")
+
+
+async def on_app_reply(ev):
+    """Somebody answered a customer in the Instagram app itself: the bot steps back."""
+    message = ev.get("message") or {}
+    customer = (ev.get("recipient") or {}).get("id", "")
+    mid = message.get("mid")
+    if not customer or customer in OWN_IDS or not mid or seen_before("e:" + mid):
+        return
+    body = message.get("text") or ""
+    extra = attachments_text(message)
+    if message.get("is_deleted") or was_ours(body):
+        return  # sent by the bot or from Telegram
+    pause(customer)
+    LATEST.pop(customer, None)
+    waiting_clear("dm", customer)
+    content = "\n".join(p for p in (body, extra) if p) or "(без текста)"
+    history_add(customer, "assistant", content)
+    who = await ig_name(customer)
+    if await is_forum() and not DB.execute("SELECT 1 FROM topics WHERE key=?", ("dm:" + customer,)).fetchone():
+        return  # no conversation in Telegram yet: nothing to show
+    await forward("<b>👤 ОПЕРАТОР ОТВЕТИЛ В INSTAGRAM</b>\n%s<i>Бот молчит с этим клиентом 1 час.</i>" % quote(content),
+                  "dm", customer, who, dm_topic(customer, who))
+
+
 # ---------------------------------------------------------------- Instagram -> Telegram
 async def forward(text, kind, ig_id, who, topic=None, buttons=None):
     if not TG_CHAT_ID:
@@ -516,7 +608,8 @@ async def on_messaging(ev):
     if not message:
         return  # read receipts, reactions, etc.
     if message.get("is_echo"):
-        return  # our own outgoing messages
+        await on_app_reply(ev)  # sent from the shop's account
+        return
     sender = (ev.get("sender") or {}).get("id", "")
     if not sender or sender in OWN_IDS:
         return
@@ -538,9 +631,12 @@ async def on_messaging(ev):
     await forward(text, "dm", sender, who, dm_topic(sender, who))
     customer_text = "\n".join(p for p in (body, "[вложение: %s]" % extra if extra else "") if p)
     history_add(sender, "user", customer_text or "(без текста)")
+    quiet = (trivial(body) or closing(body)) and not extra
     if auto_on() and not paused(sender) and not (trivial(body) and not extra):
         LATEST[sender] = mid
         asyncio.ensure_future(auto_reply_dm(sender, who, mid))
+    elif not quiet and not message.get("is_deleted"):
+        waiting_add("dm", sender, who, content)  # a person has to answer
 
 
 async def on_comment(value):
@@ -549,6 +645,8 @@ async def on_comment(value):
         return
     author = value.get("from") or {}
     if author.get("id") and author.get("id") in OWN_IDS:
+        if value.get("parent_id") and not was_ours(value.get("text")):
+            waiting_clear("comment", value["parent_id"])  # answered in the Instagram app
         return  # our own comments and replies
     if seen_before("c:" + cid):
         return
@@ -589,6 +687,8 @@ async def report_auto(reply, need, err, kind, ig_id, who, question, where, topic
     if not TG_CHAT_ID:
         return
     what = "директ" if kind == "dm" else "коммент"
+    if need or (err and not reply):
+        waiting_add(kind, ig_id, who, question)
     if err and not reply:
         _, thread = await post("<b>⚠️ АВТООТВЕТ НЕ СРАБОТАЛ</b>\n<i>%s</i>\nОтветьте сами." % h(err), **post_kw(topic))
         await alert("<b>⚠️ НУЖЕН ОПЕРАТОР · %s</b>\n<i>%s, бот не смог ответить</i>\n%s"
@@ -615,15 +715,17 @@ async def auto_reply_dm(sender, who, mid):
     await asyncio.sleep(AUTO_DELAY)
     if LATEST.get(sender) != mid or paused(sender) or not auto_on():
         return  # a newer message will be answered, or a human took over
-    if not count_today(sender):
-        return
     history = history_get(sender)
     question = "\n".join(t for r, t in history[-3:] if r == "user")
+    if not count_today(sender):
+        waiting_add("dm", sender, who, question)
+        return
     ex = [(q, a) for _, q, a in examples_all()]
     reply, need, skip, err = await ai.answer(kb_all(), ex, history, "dm")
     if skip:
         return
     if reply and LATEST.get(sender) == mid and not paused(sender):
+        note_sent(reply)
         ok, data = await graph("POST", "%s/messages" % sender_path(),
                                body={"recipient": {"id": sender}, "message": {"text": reply}})
         if not ok:
@@ -646,6 +748,7 @@ async def auto_reply_comment(cid, who, text, topic=None):
     if reply and reply in recent_public():
         reply, err = None, "ответ совпал с недавним — не отправил, чтобы не выглядеть как спам"
     if reply:
+        note_sent(reply)
         ok, data = await graph("POST", "%s/replies" % cid, params={"message": reply})
         if not ok:
             reply, err = None, "Instagram: " + graph_error(data)
@@ -754,6 +857,7 @@ async def send_reply(link, text):
     kind, ig_id, who = link
     if kind == "pm" and not text.startswith("/dm"):
         text = "/dm " + text
+    note_sent(text[3:] if kind != "dm" and text.startswith("/dm") else text)
     if kind == "dm":
         ok, data = await graph("POST", "%s/messages" % sender_path(),
                                body={"recipient": {"id": ig_id}, "message": {"text": text}})
@@ -896,6 +1000,7 @@ async def send_owner_reply(chat_id, msg, text, link, reply):
         ok, data, where = False, {"error": {"message": str(e)}}, ""
     if ok:
         kind, ig_id = link[0], link[1]
+        waiting_clear(kind, ig_id)
         if kind == "dm":
             history_add(ig_id, "assistant", text)
             pause(ig_id)
@@ -1092,10 +1197,11 @@ async def on_startup(app):
     if TG_BOT_TOKEN:
         app["poller"] = asyncio.ensure_future(tg_polling(app))
         app["cleaner"] = asyncio.ensure_future(topic_cleaner(app))
+        app["reminder"] = asyncio.ensure_future(reminder(app))
 
 
 async def on_cleanup(app):
-    for name in ("poller", "keeper", "cleaner"):
+    for name in ("poller", "keeper", "cleaner", "reminder"):
         task = app.get(name)
         if task:
             task.cancel()
