@@ -71,6 +71,10 @@ BITO_API_KEY = os.environ.get("BITO_API_KEY", "").strip().strip("\"'").strip()
 BITO_API = os.environ.get("BITO_API", "https://api.bito.uz/integration-api/integration/api/v2").rstrip("/")
 STOCK_EVERY = float(os.environ.get("STOCK_EVERY", "900"))  # seconds between Bito stock refreshes
 STOCK = shop.Stock()
+# Telegram user ids allowed to give setup commands (empty: everybody in our groups may)
+TG_ADMIN_IDS = set(re.findall(r"\d+", os.environ.get("TG_ADMIN_IDS", "")))
+ADMIN_COMMANDS = {"/start", "/check", "/stock", "/catalog", "/bito", "/test", "/help", "/kb", "/examples",
+                  "/learn", "/forget", "/forgetex", "/auto", "/price"}
 TG_LIMIT = 4000  # Telegram allows 4096 characters per message
 # Auto-replies: wait a little so that several quick messages get one answer (seconds).
 AUTO_DELAY = float(os.environ.get("AUTO_DELAY", "8"))
@@ -586,14 +590,22 @@ async def on_price_message(msg):
     await tg_send(TG_CHAT_ID, text)
 
 
+def may_command(msg):
+    return not TG_ADMIN_IDS or str((msg.get("from") or {}).get("id")) in TG_ADMIN_IDS
+
+
 async def price_group(msg, chat_id, text):
     """A group that is not ours: only /price and the messages of the chosen price topic matter."""
     thread = msg.get("message_thread_id") if msg.get("is_topic_message") else 0
     where = "%s:%s" % (chat_id, thread or 0)
     if text == "/price":
-        # only people of our own main group may choose the price topic (anyone can add the bot elsewhere)
-        data = await tg("getChatMember", chat_id=TG_CHAT_ID, user_id=(msg.get("from") or {}).get("id"))
-        if not data.get("ok") or data["result"].get("status") in ("left", "kicked"):
+        # anyone can add the bot to their own group, so the price topic is set only by our own people
+        if TG_ADMIN_IDS:
+            trusted = may_command(msg)
+        else:
+            data = await tg("getChatMember", chat_id=TG_CHAT_ID, user_id=(msg.get("from") or {}).get("id"))
+            trusted = data.get("ok") and data["result"].get("status") not in ("left", "kicked")
+        if not trusted:
             log.info("/price refused in chat %s", chat_id)
             return
         kv_set("price_topic", where)
@@ -1250,6 +1262,13 @@ async def on_tg_message(msg):
         if msg.get("migrate_to_chat_id"):
             log.warning("group %s became %s: put the new id into TG_CHAT_ID", chat_id, msg["migrate_to_chat_id"])
         return  # strangers are ignored
+    teaching_word = text.lower().startswith("запомни") and not msg.get("reply_to_message")
+    if text.startswith("/"):
+        parts = text.split()
+        if parts[0] in ADMIN_COMMANDS and not may_command(msg):
+            return  # setup commands are for the admins only; answering customers stays open to operators
+    elif teaching_word and not may_command(msg):
+        return
     if text == "/start":
         await tg_send(chat_id, "Бот работает. chat_id: %s\n\n%s" % (chat_id, HELP), msg.get("message_id"))
         return

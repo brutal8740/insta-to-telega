@@ -520,6 +520,7 @@ async def main():
     bot = start_bot(os.path.join(tmp, "inbox7.db"), F, extra={
         "ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d/claude" % MOCK_PORT,
         "BITO_API_KEY": "shop:secret", "BITO_API": "http://127.0.0.1:%d/bito" % MOCK_PORT,
+        "TG_ADMIN_IDS": "5, 2027",
         "AUTO_DELAY": "0.3", "TG_ALERT_CHAT_ID": "-100777", "REMIND_AFTER": "2", "REMIND_CHECK": "0.2"})
     try:
         async with ClientSession() as http:
@@ -592,6 +593,17 @@ async def main():
             P = "-100999"
             price_list = "#Apple\niPhone 13 128gb 6 420 000\niPhone 14 128gb 7 000 000"
             stock_of = lambda: str(claude_calls[-1]["body"]["system"])
+            before = len(sent)
+            tg_msg("/stock", chat=F, kind="supergroup", user=77)
+            tg_msg("/learn сюрприз", chat=F, kind="supergroup", user=77)
+            tg_msg("запомни сюрприз", chat=F, kind="supergroup", user=77)
+            await asyncio.sleep(0.7)
+            assert len(sent) == before, sent[before:]
+            tg_msg("/kb", chat=F, kind="supergroup", user=2027)
+            await wait_for(lambda: len(sent) == before + 1, "second admin")
+            assert "сюрприз" not in sent[-1]["text"]
+            ok.append("commands: only the admin ids, others are ignored")
+
             tg_msg("/price", chat=P, kind="supergroup", thread=7, user=666)  # a stranger
             tg_msg(price_list, chat=P, kind="supergroup", thread=7)
             await asyncio.sleep(0.5)
