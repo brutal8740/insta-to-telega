@@ -26,6 +26,7 @@ import time
 from aiohttp import ClientSession, ClientTimeout, web
 
 import ai
+import shop
 
 # ---------------------------------------------------------------- settings
 def clean_token(value):
@@ -68,6 +69,8 @@ REMIND_AFTER = float(os.environ.get("REMIND_AFTER", "600"))  # seconds a custome
 REMIND_CHECK = float(os.environ.get("REMIND_CHECK", "30"))
 BITO_API_KEY = os.environ.get("BITO_API_KEY", "").strip().strip("\"'").strip()
 BITO_API = os.environ.get("BITO_API", "https://api.bito.uz/integration-api/integration/api/v2").rstrip("/")
+STOCK_EVERY = float(os.environ.get("STOCK_EVERY", "900"))  # seconds between Bito stock refreshes
+STOCK = shop.Stock()
 TG_LIMIT = 4000  # Telegram allows 4096 characters per message
 # Auto-replies: wait a little so that several quick messages get one answer (seconds).
 AUTO_DELAY = float(os.environ.get("AUTO_DELAY", "8"))
@@ -103,6 +106,8 @@ def db_open():
     con.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 " ig_id TEXT, role TEXT, text TEXT, ts INTEGER)")
     con.execute("CREATE TABLE IF NOT EXISTS botans (tg_msg_id INTEGER PRIMARY KEY, question TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS prices (key TEXT PRIMARY KEY, name TEXT, price INTEGER, ts INTEGER,"
+                " pending INTEGER)")
     con.execute("CREATE TABLE IF NOT EXISTS waiting (key TEXT PRIMARY KEY, kind TEXT, ig_id TEXT, who TEXT,"
                 " question TEXT, ts INTEGER, reminded INTEGER DEFAULT 0)")
     con.execute("CREATE TABLE IF NOT EXISTS topics (key TEXT PRIMARY KEY, thread_id INTEGER,"
@@ -506,6 +511,122 @@ async def topic_cleaner(app):
             log.exception("topic cleaner failed")
 
 
+# ---------------------------------------------------------------- stock (Bito) and prices (Telegram)
+def fresh_prices():
+    return DB.execute("SELECT name, price FROM prices WHERE price > 0 AND ts >= ?",
+                      (int(time.time() - shop.PRICE_MAX_DAYS * 86400),)).fetchall()
+
+
+def catalog_for(who=None):
+    """Stock lines for the model. Off for customers until /catalog on; always on for the /test account."""
+    test = test_user()
+    if not (kv_get("catalog") == "1" or (test and who and bot_may_answer(who))) or not STOCK.fresh():
+        return ""
+    return shop.catalog(STOCK.items, fresh_prices())
+
+
+def day_start():
+    """Unix time of today's midnight in Tashkent (UTC+5)."""
+    return int((time.time() + 18000) // 86400 * 86400 - 18000)
+
+
+def greet_note(ig_id):
+    said = DB.execute("SELECT 1 FROM history WHERE ig_id=? AND role='assistant' AND ts >= ?",
+                      (ig_id, day_start())).fetchone()
+    return ("The store has already talked to this customer today: do not greet again." if said
+            else "This is the first reply to this customer today: greet once.")
+
+
+HELLO = {"salom", "салом", "assalomu", "assalom", "alaykum", "aleykum", "ассалому", "алайкум", "ассалом",
+         "alik", "привет", "здравствуйте", "salomalaykum", "asalomu", "aka", "opa", "ака", "опа"}
+
+
+def only_hello(text):
+    words = re.findall(r"\w+", (text or "").lower())
+    return bool(words) and len(words) <= 4 and all(w in HELLO for w in words)
+
+
+def hellos_today(ig_id):
+    rows = DB.execute("SELECT text FROM history WHERE ig_id=? AND role='user' AND ts >= ?",
+                      (ig_id, day_start())).fetchall()
+    return sum(1 for r in rows if only_hello(r[0]))
+
+
+def save_prices(items, ts):
+    """Store a price list. Returns [(name, old, new)] of suspicious jumps that were not applied."""
+    jumps = []
+    for name, price in items:
+        key = shop.key_of(name)
+        row = DB.execute("SELECT price, ts, pending FROM prices WHERE key=?", (key,)).fetchone()
+        if row and row[0] and ts < row[1]:
+            continue  # an older list does not replace a newer one
+        if row and row[0] and abs(price - row[0]) > row[0] * shop.PRICE_JUMP and row[2] != price:
+            DB.execute("UPDATE prices SET pending=? WHERE key=?", (price, key))
+            jumps.append((name, row[0], price))
+            continue
+        DB.execute("INSERT OR REPLACE INTO prices VALUES (?,?,?,?,NULL)", (key, name, price, ts))
+    DB.commit()
+    return jumps
+
+
+async def on_price_message(msg):
+    items = shop.parse_prices(msg.get("text") or msg.get("caption") or "")
+    if not items:
+        return
+    origin = msg.get("forward_origin") or {}
+    ts = origin.get("date") or msg.get("forward_date") or msg.get("date") or int(time.time())
+    jumps = save_prices(items, int(ts))
+    text = "💰 Прайс прочитан: %d позиций от %s." % (len(items), time.strftime("%d.%m", time.gmtime(ts + 18000)))
+    if time.time() - ts > shop.PRICE_MAX_DAYS * 86400:
+        text += "\n⚠️ Прайс старше %d дней: цены из него бот клиентам не называет." % shop.PRICE_MAX_DAYS
+    if jumps:
+        text += "\n⚠️ Цена изменилась больше чем на 15% — не применил:\n" + "\n".join(
+            "• %s: %s → %s" % (n, shop.money(o), shop.money(v)) for n, o, v in jumps[:10])
+        text += "\nЕсли это верно, перешлите этот прайс ещё раз."
+    await tg_send(TG_CHAT_ID, text)
+
+
+async def price_group(msg, chat_id, text):
+    """A group that is not ours: only /price and the messages of the chosen price topic matter."""
+    thread = msg.get("message_thread_id") if msg.get("is_topic_message") else 0
+    where = "%s:%s" % (chat_id, thread or 0)
+    if text == "/price":
+        # only people of our own main group may choose the price topic (anyone can add the bot elsewhere)
+        data = await tg("getChatMember", chat_id=TG_CHAT_ID, user_id=(msg.get("from") or {}).get("id"))
+        if not data.get("ok") or data["result"].get("status") in ("left", "kicked"):
+            log.info("/price refused in chat %s", chat_id)
+            return
+        kv_set("price_topic", where)
+        await tg_send(chat_id, "✅ Беру цены из этой темы. Перешлите сюда последний прайс.",
+                      thread=thread or None)
+        await tg_send(TG_CHAT_ID, "💰 Тема с прайсом подключена.")
+    elif kv_get("price_topic") == where:
+        await on_price_message(msg)
+
+
+async def stock_report(query):
+    """/stock <words>: what the bot sees and what price it would tell."""
+    if not STOCK.ts:
+        return "Остатки из Bito ещё не загружены%s" % (": " + STOCK.error if STOCK.error else ", подождите минуту.")
+    prices = fresh_prices()
+    head = "📦 В наличии названий: %d · цен из прайса (свежих): %d\nКлиентам каталог: %s" % (
+        len(STOCK.items), len(prices), "включён" if kv_get("catalog") == "1" else "выключен (только /test)")
+    if not query:
+        return head + "\nНапример: /stock iphone 13"
+    words = shop.tokens(query)
+    found = {n: b for n, b in STOCK.items.items() if words <= shop.tokens(n)}
+    used = sum(1 for n in found if shop.is_used(n))
+    lines = shop.catalog(found, prices).replace("price: manager", "цену называет менеджер").split("\n")
+    body = "\n".join(x for x in lines[:40] if x) or "новых не найдено"
+    return "%s\n\n%s%s" % (head, body, "\n\nБ/у (цену называет оператор): %d" % used if used else "")
+
+
+async def stock_keeper(app):
+    while True:
+        await STOCK.refresh(HTTP, BITO_API, BITO_API_KEY)
+        await asyncio.sleep(STOCK_EVERY)
+
+
 # ---------------------------------------------------------------- who answered, who is waiting
 SENT = []  # (time, text) of what was sent from the bot or Telegram, to tell it apart from the Instagram app
 CLOSING = {"ok", "ок", "okey", "xop", "hop", "хоп", "rahmat", "raxmat", "рахмат", "спасибо", "хорошо", "tushunarli",
@@ -732,11 +853,18 @@ async def auto_reply_dm(sender, who, mid):
         return  # a newer message will be answered, a human took over, or test mode
     history = history_get(sender)
     question = "\n".join(t for r, t in history[-3:] if r == "user")
+    if history and history[-1][0] == "user" and only_hello(history[-1][1]) and hellos_today(sender) >= 3:
+        if take("hello:%s:%d" % (sender, day_start()), 1):
+            waiting_add("dm", sender, who, question)
+            await alert("<b>🙋 НУЖЕН ОПЕРАТОР · %s</b>\n<i>клиент несколько раз здоровается</i>\n%s"
+                        % (h(who), quote(question)), None, ("dm", sender, who))
+        return
     if not count_today(sender):
         waiting_add("dm", sender, who, question)
         return
     ex = [(q, a) for _, q, a in examples_all()]
-    reply, need, skip, err = await ai.answer(kb_all(), ex, history, "dm")
+    reply, need, skip, err = await ai.answer(kb_all(), ex, history, "dm", catalog=catalog_for(who),
+                                             note=greet_note(sender))
     if skip:
         return
     if reply and LATEST.get(sender) == mid and not paused(sender):
@@ -757,7 +885,8 @@ async def auto_reply_comment(cid, who, text, topic=None):
     if not auto_on() or test_user():
         return
     ex = [(q, a) for _, q, a in examples_all()]
-    reply, need, skip, err = await ai.answer(kb_all(), ex, [("user", text)], "comment", recent_public())
+    reply, need, skip, err = await ai.answer(kb_all(), ex, [("user", text)], "comment", recent_public(),
+                                             catalog=catalog_for())
     if skip:
         return
     if reply and reply in recent_public():
@@ -938,6 +1067,9 @@ HELP = """Команды:
 /test @ник — режим проверки: бот отвечает только этому аккаунту; /test off — снова всем
 /check — проверить токен Instagram
 /bito — проверить связь с Bito (склады и число товаров)
+/stock iphone 13 — что в наличии и какую цену назовёт бот
+/catalog on | off — наличие и цены для всех клиентов (для /test включено всегда)
+/price — написать в теме с прайсом: брать цены оттуда
 
 Исправить бота: реплай на сообщение «🤖 Бот ответил…» — ваш текст уйдёт клиенту и станет примером.
 Ответили клиенту сами — бот молчит с ним 1 час. Реплай «/bot» на сообщение клиента — бот снова отвечает ему."""
@@ -1111,6 +1243,9 @@ async def on_tg_message(msg):
         if not in_group:
             await tg_send(chat_id, "Ваш chat_id: %s\nВпишите его в Railway в переменную TG_CHAT_ID." % chat_id)
         return
+    if in_group and chat_id not in (TG_CHAT_ID, TG_ALERT_CHAT_ID):
+        await price_group(msg, chat_id, text)
+        return
     if chat_id not in (TG_CHAT_ID, TG_ALERT_CHAT_ID):
         if msg.get("migrate_to_chat_id"):
             log.warning("group %s became %s: put the new id into TG_CHAT_ID", chat_id, msg["migrate_to_chat_id"])
@@ -1120,6 +1255,14 @@ async def on_tg_message(msg):
         return
     if text == "/check":
         await tg_send(chat_id, await token_report() + "\n\n" + await groups_report(), msg.get("message_id"))
+        return
+    if text == "/stock" or text.startswith("/stock "):
+        await send_long(chat_id, await stock_report(text[6:].strip()), msg.get("message_id"))
+        return
+    if text in ("/catalog on", "/catalog off"):
+        kv_set("catalog", "1" if text.endswith("on") else "0")
+        await tg_send(chat_id, "Наличие и цены для всех клиентов: %s." %
+                      ("включены ✅" if text.endswith("on") else "выключены"), msg.get("message_id"))
         return
     if text == "/bito":
         await tg_send(chat_id, await bito_report(), msg.get("message_id"))
@@ -1172,10 +1315,19 @@ async def tg_polling(app):
     await tg("deleteWebhook")  # long polling does not work while a Telegram webhook is set
     while True:
         try:
-            data = await tg("getUpdates", offset=offset, timeout=50, allowed_updates=["message", "callback_query"])
+            data = await tg("getUpdates", offset=offset, timeout=50, allowed_updates=["message", "edited_message", "callback_query"])
             for upd in data.get("result") or []:
                 offset = upd["update_id"] + 1
                 msg = upd.get("message")
+                edited = upd.get("edited_message")
+                if edited:
+                    chat = edited.get("chat") or {}
+                    thread = edited.get("message_thread_id") if edited.get("is_topic_message") else 0
+                    if kv_get("price_topic") == "%s:%s" % (chat.get("id"), thread or 0):
+                        try:
+                            await on_price_message(dict(edited, date=edited.get("edit_date") or edited.get("date")))
+                        except Exception:
+                            log.exception("price edit failed")
                 if upd.get("callback_query"):
                     try:
                         await on_button(upd["callback_query"])
@@ -1279,10 +1431,12 @@ async def on_startup(app):
         app["poller"] = asyncio.ensure_future(tg_polling(app))
         app["cleaner"] = asyncio.ensure_future(topic_cleaner(app))
         app["reminder"] = asyncio.ensure_future(reminder(app))
+    if BITO_API_KEY:
+        app["stock"] = asyncio.ensure_future(stock_keeper(app))
 
 
 async def on_cleanup(app):
-    for name in ("poller", "keeper", "cleaner", "reminder"):
+    for name in ("poller", "keeper", "cleaner", "reminder", "stock"):
         task = app.get(name)
         if task:
             task.cancel()

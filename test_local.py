@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import tempfile
 
 from aiohttp import ClientSession, web
@@ -36,6 +37,8 @@ async def m_tg(request):
     if method == "getChat":
         return web.json_response({"ok": True, "result": {"id": body["chat_id"],
                                                          "is_forum": str(body["chat_id"]) in FORUMS}})
+    if method == "getChatMember":
+        return web.json_response({"ok": True, "result": {"status": "left" if body.get("user_id") == 666 else "member"}})
     if method == "createForumTopic":
         next_id[0] += 1
         topics.append((body["name"], next_id[0]))
@@ -54,10 +57,18 @@ async def m_bito(request):
     if request.headers.get("api-key") != "shop:secret":
         return web.json_response({"code": 11000, "message": "wrong key"}, status=400)
     if path == "warehouse/get-paging":
-        return web.json_response({"code": 0, "data": {"total": 2, "data": [{"name": "Urganch"}, {"name": "Shovot"}]}})
+        return web.json_response({"code": 0, "data": {"total": 2, "data": [
+            {"_id": "w1", "name": "ОСНОВНОЙ Urganch"}, {"_id": "w2", "name": "Shovot"}]}})
+    if path == "product-warehouse/get-paging":
+        rows = [("p1", "w1", 1), ("p2", "w2", 2), ("p3", "w1", 1), ("p4", "w1", 0), ("p5", "w1", 3)]
+        return web.json_response({"code": 0, "data": {"total": len(rows), "data": [
+            {"product_id": a, "warehouse_id": b, "amount": c} for a, b, c in rows]}})
     if path == "product-stock/get-paging":
         return web.json_response({"code": 10003, "message": "no permission"}, status=403)
-    return web.json_response({"code": 0, "data": {"total": 1043, "data": [{"name": "x", "cost": 999}]}})
+    names = ["iPhone 13 128gb Black", "iPhone 13 128gb Blue", "B/U iPhone 15 Pro 128gb Natural",
+             "iPhone 14 128gb Red", "Chexol silikon"]
+    return web.json_response({"code": 0, "data": {"total": 1043, "data": [
+        {"_id": "p%d" % (i + 1), "name": n, "cost": 999} for i, n in enumerate(names)]}})
 
 
 async def m_graph(request):
@@ -136,9 +147,10 @@ async def wait_up(http):
     raise AssertionError("bot did not start")
 
 
-def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000], kind="private", thread=None):
+def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000], kind="private", thread=None, user=5):
     mid[0] += 1
-    m = {"message_id": mid[0], "chat": {"id": int(chat), "type": kind}, "text": text}
+    m = {"message_id": mid[0], "chat": {"id": int(chat), "type": kind}, "text": text,
+         "from": {"id": user}, "date": int(time.time())}
     if thread:
         m["is_topic_message"] = True
         m["message_thread_id"] = thread
@@ -575,6 +587,51 @@ async def main():
             await post7(inc("9002", "w7", "yana savol"))
             await wait_for(lambda: len(dms()) == n + 2, "everybody answered again")
             ok.append("test mode: only the test account is answered, /test off restores")
+
+            # stock from Bito and prices from another group's topic
+            P = "-100999"
+            price_list = "#Apple\niPhone 13 128gb 6 420 000\niPhone 14 128gb 7 000 000"
+            stock_of = lambda: str(claude_calls[-1]["body"]["system"])
+            tg_msg("/price", chat=P, kind="supergroup", thread=7, user=666)  # a stranger
+            tg_msg(price_list, chat=P, kind="supergroup", thread=7)
+            await asyncio.sleep(0.5)
+            assert not any("Прайс прочитан" in m["text"] for m in sent); ok.append("/price: strangers cannot set it")
+            tg_msg("/price", chat=P, kind="supergroup", thread=7)
+            await wait_for(lambda: any("Тема с прайсом подключена" in m["text"] for m in sent), "price topic")
+            tg_msg("iPhone 13 128gb 1 000 000", chat=P, kind="supergroup", thread=8)  # another topic
+            tg_msg(price_list, chat=P, kind="supergroup", thread=7)
+            await wait_for(lambda: any("Прайс прочитан: 2" in m["text"] for m in sent), "price list read")
+            tg_msg("iPhone 13 128gb 642 000", chat=P, kind="supergroup", thread=7)  # a typo
+            await wait_for(lambda: any("не применил" in m["text"] for m in sent), "price jump")
+            ok.append("prices: read from the chosen topic only, a typo is not applied")
+
+            tg_msg("/stock iphone", chat=F, kind="supergroup")
+            await wait_for(lambda: any("В наличии названий" in m["text"] for m in sent), "/stock")
+            rep_ = [m["text"] for m in sent if "В наличии названий" in m["text"]][-1]
+            assert "iPhone 13 128gb Black | Urganch | 6 520 000" in rep_, rep_
+            assert "iPhone 13 128gb Blue | Shovot | 6 520 000" in rep_
+            assert "Red" not in rep_ and "B/U iPhone" not in rep_ and "Б/у" in rep_ and "999" not in rep_
+            ok.append("/stock: in stock only, price + 100 000, used devices counted apart")
+
+            n = len(dms())
+            await post7(inc("9002", "w8", "iphone 13 bormi"))  # an ordinary customer, catalog is off
+            await wait_for(lambda: len(dms()) == n + 1, "answer without catalog")
+            assert "6 520 000" not in stock_of() and "do not greet again" in str(claude_calls[-1]["body"]["messages"])
+            tg_msg("/catalog on", chat=F, kind="supergroup")
+            await wait_for(lambda: any("включены" in m["text"] for m in sent), "catalog on")
+            await post7(inc("9100", "w9", "iphone 13 bormi"))
+            await wait_for(lambda: len(dms()) == n + 2, "answer with catalog")
+            assert "6 520 000" in stock_of() and "1 000 000" not in stock_of()
+            assert "first reply to this customer today" in str(claude_calls[-1]["body"]["messages"])
+            ok.append("catalog: hidden until /catalog on; greeting note once a day")
+
+            n = len(dms())
+            for i, word in enumerate(("salom", "салом", "salom aka")):
+                await post7(inc("9200", "h%d" % i, word))
+                await asyncio.sleep(1)
+            assert len(dms()) == n + 2, len(dms()) - n
+            assert any("здоровается" in m["text"] for m in alerts("НУЖЕН ОПЕРАТОР"))
+            ok.append("third 'salom' of the day: no answer, the operator is called")
     finally:
         bot.terminate()
         out += bot.communicate(timeout=10)[0].decode()
