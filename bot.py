@@ -161,6 +161,15 @@ def auto_on():
     return ai.enabled() and kv_get("auto", "1") == "1"
 
 
+def test_user():
+    """Test mode: the nick (lowercase, without @) of the only account the bot answers, or ''."""
+    return kv_get("test_user", "") or ""
+
+
+def bot_may_answer(who):
+    return not test_user() or (who or "").lstrip("@").lower() == test_user()
+
+
 def paused(ig_id):
     return time.time() < float(kv_get("pause:" + ig_id, "0") or 0)
 
@@ -632,6 +641,8 @@ async def on_messaging(ev):
     customer_text = "\n".join(p for p in (body, "[вложение: %s]" % extra if extra else "") if p)
     history_add(sender, "user", customer_text or "(без текста)")
     quiet = (trivial(body) or closing(body)) and not extra
+    if not bot_may_answer(who):
+        return  # test mode: operators handle everybody else, no reminders
     if auto_on() and not paused(sender) and not (trivial(body) and not extra):
         LATEST[sender] = mid
         asyncio.ensure_future(auto_reply_dm(sender, who, mid))
@@ -662,7 +673,9 @@ async def on_comment(value):
     text = "<b>🗨 %s · %s</b>\n<i>%s</i>\n%s" % (label, who_html(who), under,
                                                quote(value.get("text") or "(без текста)"))
     go = False
-    if auto_on():
+    if test_user():
+        text += "<i>🧪 Режим проверки: под постами бот не отвечает.</i>"
+    elif auto_on():
         if trivial(value.get("text")):
             text += "<i>🤐 Только смайлы/отметки — бот не отвечает.</i>"
         else:
@@ -713,8 +726,8 @@ async def report_auto(reply, need, err, kind, ig_id, who, question, where, topic
 
 async def auto_reply_dm(sender, who, mid):
     await asyncio.sleep(AUTO_DELAY)
-    if LATEST.get(sender) != mid or paused(sender) or not auto_on():
-        return  # a newer message will be answered, or a human took over
+    if LATEST.get(sender) != mid or paused(sender) or not auto_on() or not bot_may_answer(who):
+        return  # a newer message will be answered, a human took over, or test mode
     history = history_get(sender)
     question = "\n".join(t for r, t in history[-3:] if r == "user")
     if not count_today(sender):
@@ -739,7 +752,7 @@ async def auto_reply_dm(sender, who, mid):
 
 async def auto_reply_comment(cid, who, text, topic=None):
     await asyncio.sleep(random.uniform(*COMMENT_DELAY))  # a live seller does not answer in one second
-    if not auto_on():
+    if not auto_on() or test_user():
         return
     ex = [(q, a) for _, q, a in examples_all()]
     reply, need, skip, err = await ai.answer(kb_all(), ex, [("user", text)], "comment", recent_public())
@@ -920,6 +933,7 @@ HELP = """Команды:
 /examples — примеры правильных ответов
 /forgetex 3 — забыть пример №3
 /auto on | /auto off — включить или выключить автоответы
+/test @ник — режим проверки: бот отвечает только этому аккаунту; /test off — снова всем
 /check — проверить токен Instagram
 
 Исправить бота: реплай на сообщение «🤖 Бот ответил…» — ваш текст уйдёт клиенту и станет примером.
@@ -938,6 +952,31 @@ async def groups_report():
         lines.append("Группа операторов TG_ALERT_CHAT_ID=%s: %s" % (
             TG_ALERT_CHAT_ID, "работает ✅" if data.get("ok") else "ошибка ❌ " + str(data.get("description"))))
     return "\n".join(lines)
+
+
+async def test_command(chat_id, text, mid):
+    arg = text[5:].strip()
+    if not arg:
+        state = "включён: отвечаю только @%s" % test_user() if test_user() else "выключен"
+        await tg_send(chat_id, "🧪 Режим проверки %s.\n/test @ник — включить, /test off — выключить." % state, mid)
+        return
+    if arg.lower() == "off":
+        kv_set("test_user", "")
+        await tg_send(chat_id, "Режим проверки выключен. Бот снова отвечает всем ✅"
+                      if auto_on() else "Режим проверки выключен. Автоответы выключены (/auto on).", mid)
+        return
+    nick = arg.rstrip("/").split("/")[-1].lstrip("@").lower()  # "@nick", "nick" or a profile link
+    if not re.fullmatch(r"[a-z0-9._]{1,30}", nick):
+        await tg_send(chat_id, "Напишите ник из Instagram, например: /test @azizbekp0", mid)
+        return
+    kv_set("test_user", nick)
+    kv_set("auto", "1")
+    for (ig_id,) in DB.execute("SELECT ig_id FROM names WHERE lower(name)=?", ("@" + nick,)).fetchall():
+        kv_set("pause:" + ig_id, "0")  # the bot may have been silenced for this account earlier
+    DB.execute("DELETE FROM waiting")
+    DB.commit()
+    await tg_send(chat_id, "🧪 Режим проверки: отвечаю только @%s. Остальным отвечают операторы, "
+                  "под постами молчу. Выключить: /test off" % nick, mid)
 
 
 async def send_long(chat_id, text, reply_to=None):
@@ -1045,6 +1084,9 @@ async def on_tg_message(msg):
         return
     if text == "/check":
         await tg_send(chat_id, await token_report() + "\n\n" + await groups_report(), msg.get("message_id"))
+        return
+    if text == "/test" or text.startswith("/test "):
+        await test_command(chat_id, text, msg.get("message_id"))
         return
     is_command = text in ("/help", "/kb", "/examples") or text.startswith(("/learn", "/forget", "/auto")) \
         or (text.lower().startswith("запомни") and not msg.get("reply_to_message"))

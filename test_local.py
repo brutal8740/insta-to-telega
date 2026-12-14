@@ -538,6 +538,23 @@ async def main():
             await post7(inc("7201", "w4", "rahmat"))
             await asyncio.sleep(2.8)
             assert len(alerts("ЖДЁТ")) == 1; ok.append("reminder: 'rahmat' does not ring")
+
+            tg_msg("/test @somebody.else", chat=F, kind="supergroup")
+            await wait_for(lambda: any("отвечаю только @somebody.else" in m["text"] for m in sent), "test mode on")
+            n = len(dms())
+            await post7(inc("9002", "w5", "salom, narxi?"))  # not the test account
+            await asyncio.sleep(2.8)
+            assert len(dms()) == n and len(alerts("ЖДЁТ")) == 1
+            tg_msg("/test https://instagram.com/Client1/", chat=F, kind="supergroup")
+            await wait_for(lambda: any("отвечаю только @client1" in m["text"] for m in sent), "test account set")
+            await post7(inc("7201", "w6", "salom, narxi?"))  # the test account, pause lifted
+            await wait_for(lambda: len(dms()) == n + 1, "test account answered")
+            assert dms()[-1][3]["recipient"] == {"id": "7201"}
+            tg_msg("/test off", chat=F, kind="supergroup")
+            await wait_for(lambda: any("выключен" in m["text"] for m in sent[-2:]), "test mode off")
+            await post7(inc("9002", "w7", "yana savol"))
+            await wait_for(lambda: len(dms()) == n + 2, "everybody answered again")
+            ok.append("test mode: only the test account is answered, /test off restores")
     finally:
         bot.terminate()
         out += bot.communicate(timeout=10)[0].decode()
