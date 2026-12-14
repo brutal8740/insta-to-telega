@@ -49,6 +49,17 @@ async def m_tg(request):
     return web.json_response({"ok": True, "result": True})
 
 
+async def m_bito(request):
+    path = request.match_info["path"]
+    if request.headers.get("api-key") != "shop:secret":
+        return web.json_response({"code": 11000, "message": "wrong key"}, status=400)
+    if path == "warehouse/get-paging":
+        return web.json_response({"code": 0, "data": {"total": 2, "data": [{"name": "Urganch"}, {"name": "Shovot"}]}})
+    if path == "product-stock/get-paging":
+        return web.json_response({"code": 10003, "message": "no permission"}, status=403)
+    return web.json_response({"code": 0, "data": {"total": 1043, "data": [{"name": "x", "cost": 999}]}})
+
+
 async def m_graph(request):
     body = await request.json() if request.can_read_body else None
     graph_calls.append((request.method, request.match_info["path"], dict(request.query), body))
@@ -140,6 +151,7 @@ def tg_msg(text, reply_to=None, chat=CHAT, mid=[1000], kind="private", thread=No
 
 async def main():
     app = web.Application()
+    app.router.add_post("/bito/{path:.*}", m_bito)
     app.router.add_post("/tg/bot%s/{method}" % TOKEN, m_tg)
     app.router.add_get("/graph/refresh_access_token", m_refresh)
     app.router.add_post("/claude/v1/messages", m_claude)
@@ -495,6 +507,7 @@ async def main():
     sent.clear(); graph_calls.clear()
     bot = start_bot(os.path.join(tmp, "inbox7.db"), F, extra={
         "ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d/claude" % MOCK_PORT,
+        "BITO_API_KEY": "shop:secret", "BITO_API": "http://127.0.0.1:%d/bito" % MOCK_PORT,
         "AUTO_DELAY": "0.3", "TG_ALERT_CHAT_ID": "-100777", "REMIND_AFTER": "2", "REMIND_CHECK": "0.2"})
     try:
         async with ClientSession() as http:
@@ -538,6 +551,13 @@ async def main():
             await post7(inc("7201", "w4", "rahmat"))
             await asyncio.sleep(2.8)
             assert len(alerts("ЖДЁТ")) == 1; ok.append("reminder: 'rahmat' does not ring")
+
+            tg_msg("/bito", chat=F, kind="supergroup")
+            await wait_for(lambda: any("Проверка Bito" in m["text"] for m in sent), "/bito")
+            rep = [m["text"] for m in sent if "Проверка Bito" in m["text"]][-1]
+            assert "Urganch, Shovot" in rep and "1043" in rep and "no permission" in rep
+            assert "secret" not in rep and "999" not in rep
+            ok.append("/bito: warehouses and counts, key and prices hidden")
 
             tg_msg("/test @somebody.else", chat=F, kind="supergroup")
             await wait_for(lambda: any("отвечаю только @somebody.else" in m["text"] for m in sent), "test mode on")

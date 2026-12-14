@@ -66,6 +66,8 @@ log = logging.getLogger("bot")
 TOPIC_TTL_DAYS = float(os.environ.get("TOPIC_TTL_DAYS", "7"))  # quiet topics are deleted after this
 REMIND_AFTER = float(os.environ.get("REMIND_AFTER", "600"))  # seconds a customer waits before a reminder
 REMIND_CHECK = float(os.environ.get("REMIND_CHECK", "30"))
+BITO_API_KEY = os.environ.get("BITO_API_KEY", "").strip().strip("\"'").strip()
+BITO_API = os.environ.get("BITO_API", "https://api.bito.uz/integration-api/integration/api/v2").rstrip("/")
 TG_LIMIT = 4000  # Telegram allows 4096 characters per message
 # Auto-replies: wait a little so that several quick messages get one answer (seconds).
 AUTO_DELAY = float(os.environ.get("AUTO_DELAY", "8"))
@@ -935,6 +937,7 @@ HELP = """Команды:
 /auto on | /auto off — включить или выключить автоответы
 /test @ник — режим проверки: бот отвечает только этому аккаунту; /test off — снова всем
 /check — проверить токен Instagram
+/bito — проверить связь с Bito (склады и число товаров)
 
 Исправить бота: реплай на сообщение «🤖 Бот ответил…» — ваш текст уйдёт клиенту и станет примером.
 Ответили клиенту сами — бот молчит с ним 1 час. Реплай «/bot» на сообщение клиента — бот снова отвечает ему."""
@@ -951,6 +954,39 @@ async def groups_report():
         data = await tg("sendMessage", chat_id=TG_ALERT_CHAT_ID, text="✅ Проверка: сюда будут приходить «нужен оператор».")
         lines.append("Группа операторов TG_ALERT_CHAT_ID=%s: %s" % (
             TG_ALERT_CHAT_ID, "работает ✅" if data.get("ok") else "ошибка ❌ " + str(data.get("description"))))
+    return "\n".join(lines)
+
+
+async def bito(path, body):
+    """Read from Bito. Returns (ok, data, error text). Only list requests are used: nothing is changed."""
+    try:
+        async with HTTP.post("%s/%s" % (BITO_API, path), json=body,
+                             headers={"api-key": BITO_API_KEY, "Accept-Language": "ru"}) as r:
+            data = await r.json(content_type=None)
+    except Exception as e:
+        return False, None, "нет связи с Bito (%s)" % type(e).__name__
+    if not isinstance(data, dict) or data.get("code") != 0:
+        d = data if isinstance(data, dict) else {}
+        return False, None, "%s (код %s)" % (d.get("message") or "неизвестный ответ", d.get("code"))
+    return True, data.get("data") or {}, ""
+
+
+async def bito_report():
+    """/bito: is the key accepted and what may it read. Purchase prices are never shown."""
+    if not BITO_API_KEY:
+        return "❌ BITO_API_KEY пустой. Впишите ключ в Railway → Variables."
+    lines = ["Проверка Bito (ключ не показывается):"]
+    if ":" not in BITO_API_KEY:
+        lines.append("⚠️ В ключе нет двоеточия. Нужен api_key целиком: компания:длинный_код")
+    ok, data, err = await bito("warehouse/get-paging", {"page": 1, "limit": 50})
+    if ok:
+        names = [str(w.get("name") or "?") for w in data.get("data") or []]
+        lines.append("✅ Склады (%s): %s" % (data.get("total", len(names)), ", ".join(names) or "нет"))
+    else:
+        lines.append("❌ Склады: %s" % err)
+    for path, title in (("product/get-paging", "Товары"), ("product-stock/get-paging", "Остатки (записей)")):
+        ok, data, err = await bito(path, {"page": 1, "limit": 1})
+        lines.append("✅ %s: %s" % (title, data.get("total", "?")) if ok else "❌ %s: %s" % (title, err))
     return "\n".join(lines)
 
 
@@ -1084,6 +1120,9 @@ async def on_tg_message(msg):
         return
     if text == "/check":
         await tg_send(chat_id, await token_report() + "\n\n" + await groups_report(), msg.get("message_id"))
+        return
+    if text == "/bito":
+        await tg_send(chat_id, await bito_report(), msg.get("message_id"))
         return
     if text == "/test" or text.startswith("/test "):
         await test_command(chat_id, text, msg.get("message_id"))
